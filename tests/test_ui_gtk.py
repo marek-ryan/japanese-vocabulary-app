@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -1643,6 +1644,22 @@ def step():
 GLib.timeout_add(200, step)
 sys.exit(main(["--ui", "gtk", "--data-dir", sys.argv[1]]))
 """
+
+
+def test_signals_fall_back_when_glibunix_has_no_signal_add(monkeypatch):
+    """Ubuntu 24.04 ships the GLibUnix namespace but its PyGObject has no
+    signal_add in it, so the handler has to go through GLib instead."""
+    bare = types.ModuleType("GLibUnix")
+    calls = []
+    monkeypatch.setattr(gi, "require_version", lambda *args: None)
+    monkeypatch.setattr(gi.repository, "GLibUnix", bare, raising=False)
+    monkeypatch.setitem(sys.modules, "gi.repository.GLibUnix", bare)
+    monkeypatch.setattr(
+        ui_gtk.GLib, "unix_signal_add", lambda *args: calls.append(args) or 7,
+    )
+    handler = lambda: True  # noqa: E731
+    assert ui_gtk._unix_signal_add(0, signal.SIGTERM, handler) == 7
+    assert calls == [(0, signal.SIGTERM, handler)]
 
 
 # SIGHUP is what closing the terminal Seito was started from sends.

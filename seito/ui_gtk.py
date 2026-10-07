@@ -207,15 +207,18 @@ def _unix_signal_add(
 ) -> int:
     """GLibUnix.signal_add where it exists, else GLib.unix_signal_add.
 
-    Newer PyGObject deprecates the GLib name, and older releases, such as
-    Ubuntu 24.04's, have only that one.
+    Newer PyGObject deprecates the GLib name. Older releases, such as
+    Ubuntu 24.04's, have only that one, even where GLib already ships the
+    GLibUnix namespace without signal_add in it.
     """
     try:
         gi.require_version("GLibUnix", "2.0")
         from gi.repository import GLibUnix
     except (ImportError, ValueError):
-        return GLib.unix_signal_add(priority, number, handler)
-    return GLibUnix.signal_add(priority, number, handler)
+        GLibUnix = None
+    if GLibUnix is not None and hasattr(GLibUnix, "signal_add"):
+        return GLibUnix.signal_add(priority, number, handler)
+    return GLib.unix_signal_add(priority, number, handler)
 
 
 def _surface_hex() -> str:
