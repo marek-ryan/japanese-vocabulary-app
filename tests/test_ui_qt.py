@@ -971,7 +971,8 @@ def test_long_answer_does_not_widen_the_window(qapp, window):
 
 
 def test_start_page_fits_a_narrow_window(qapp, demo_window):
-    demo_window.resize(360, 640)
+    # 480 leaves room for the wider Windows style; Fusion needs under 360.
+    demo_window.resize(480, 640)
     qapp.processEvents()
     page = demo_window.start_page
     scroller = page.scroller

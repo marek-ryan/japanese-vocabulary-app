@@ -364,9 +364,10 @@ def test_unusable_folder_is_reported(tmp_path):
     assert store.sessions() == []
     with pytest.raises(StoreError, match="Can't create") as caught:
         store.save_settings({})
-    # The path once, and the reason without the errno noise.
+    # The folder once, and the reason without the errno noise. Windows also
+    # names the file in the way, which is useful, so only the folder is counted.
     message = str(caught.value)
-    assert message.count(str(blocker)) == 1
+    assert message.count(str(blocker / "data")) == 1
     assert "Errno" not in message
 
 
