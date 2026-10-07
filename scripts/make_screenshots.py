@@ -148,7 +148,10 @@ class Recorder:
         sheet = Image.new("RGB", (width, height * len(self.frames)))
         for index, (image, _) in enumerate(self.frames):
             sheet.paste(image, (0, height * index))
-        palette = sheet.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
+        # Median cut gives the few red pixels of "Wrong" no red at all.
+        palette = sheet.quantize(
+            colors=256, method=Image.Quantize.MAXCOVERAGE,
+        )
         images = [
             image.quantize(palette=palette, dither=Image.Dither.NONE)
             for image, _ in self.frames

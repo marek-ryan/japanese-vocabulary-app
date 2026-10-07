@@ -15,10 +15,10 @@ It runs on Linux with GTK 4 and libadwaita and on Windows with Qt. Progress stay
 - Type the answer in kana or kanji and press Enter. The next word shows straight away. The previous one stays on screen with its correct form, in large type if you got it wrong.
 - A missed word comes back after three others until it is typed right. Only the first try counts for its schedule.
 - Hiragana and katakana count the same, as do full-width and half-width characters. Spaces around the answer are ignored and an empty Enter does nothing.
-- Some prompts fit more than one word and any of them is right: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Once one has been studied, typing it for the other is still right, but the other comes back until it is typed itself.
+- Some prompts fit more than one word and any of them is right: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Typing the one you already know for the other counts as right, but the other comes back without its answer until you type it.
 - Stop ends a session early and keeps the answers so far. Closing the window in the middle of a session does the same.
 - A sound plays for each right and wrong answer, and a new one cuts off the last. Without an audio device Seito stays silent.
-- Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, a chart of every session's success rate, and the session history. The chart follows the light or dark theme.
+- Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, overall accuracy, a chart of each session's success rate over the 60 days up to the latest one, and the full session history. The chart follows the light or dark theme.
 
 ![Progress in dark mode: the counts, success per session marked by kind of session, and the history](images/gtk-dark-progress.png)
 
@@ -38,7 +38,8 @@ SM-2, counted in calendar days:
 
 - The core in `seito/` is plain Python: the word list, scheduling, sessions, storage, the chart and the import. It needs matplotlib, plus pygame-ce or pygame for the sounds (`python-pygame` on Arch).
 - On Linux the window is GTK 4 with libadwaita (`ui_gtk.py`). On Windows, and on Linux without GTK 4.12 and libadwaita 1.5, it is PySide6 (`ui_qt.py`). `--ui gtk` or `--ui qt` picks one. They share their wording through `labels.py`.
-- Both put the chart in their own matplotlib canvas and never use pyplot, so closing the window ends the process, Progress open or not.
+- Both draw the chart with matplotlib in their own canvas, never pyplot.
+- Kanji are drawn in a Japanese font, asked for by name (Noto Sans CJK JP first), never a Chinese or Korean cut.
 - An error in a button handler shows up in a dialog instead of leaving the button dead. A data folder that can't be read or saved to is reported the same way.
 - Closing the window or the terminal it was started from, Ctrl+C and a SIGTERM from a logout all save the session in progress.
 
@@ -52,19 +53,6 @@ SM-2, counted in calendar days:
   - macOS: `~/Library/Application Support/seito`
 - `--data-dir DIR` or the `SEITO_DATA_DIR` variable points it somewhere else. The folder is only made on the first save.
 - In the GTK version, starting Seito again on the same folder brings up the window already open. Another folder gets a window of its own.
-
-### Progress from the old version
-
-The old app kept progress in `data/words.db` and `data/user_data.csv` inside the clone. Copy `data/` out of the clone before pulling, then:
-
-```sh
-python main.py --import-from path/to/old/data --dry-run   # report only
-python main.py --import-from path/to/old/data
-```
-
-- The files are copied to `legacy/` in the data folder and checked by SHA-256. Only the copies are read, and the old folder is never changed.
-- Words are matched by Japanese and English, so the reading fixes keep their progress. Anything unreadable stops the import before the database changes.
-- Ease above 2.5 is lowered to 2.5 and review gaps are capped at 365 days. A data folder takes one import.
 
 ## Try it
 
@@ -119,11 +107,31 @@ py -m venv .venv
 
 `pythonw` starts it without a console window.
 
-**Older Linux** (no GTK 4, or libadwaita before 1.5 as on Debian 12 and Ubuntu 22.04): `pip install PySide6-Essentials` in the venv. Seito then falls back to Qt by itself, and `--ui qt` forces it.
+**Older Linux** (Debian 12, Ubuntu 22.04, or no GTK 4) gets the Qt version:
 
-With a venv, run the commands in this README with `.venv/bin/python` (`.venv\Scripts\python` on Windows) in place of `python`.
+```sh
+sudo apt install python3-venv libxcb-cursor0 fonts-noto-cjk
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt PySide6-Essentials
+.venv/bin/python main.py
+```
 
-Seito asks for the Japanese forms of Noto Sans CJK by name, so kanji are not drawn from a Chinese or Korean font.
+Seito falls back to Qt by itself when GTK 4 or libadwaita is too old, and `--ui qt` forces it.
+
+In a venv, use `.venv/bin/python` (`.venv\Scripts\python` on Windows) for `python` in the commands in this README.
+
+## Coming from the old version
+
+The old app kept progress in `data/words.db` and `data/user_data.csv` inside its clone. Copy `data/` out of the old clone before updating it, then:
+
+```sh
+python main.py --import-from path/to/old/data --dry-run   # report only
+python main.py --import-from path/to/old/data
+```
+
+- The files are copied to `legacy/` in the data folder and checked by SHA-256. Only the copies are read, and the old folder is never changed.
+- Words are matched by Japanese and English, so the reading fixes keep their progress. Anything unreadable stops the import before the database changes.
+- Ease above 2.5 is lowered to 2.5 and review gaps are capped at 365 days. A data folder takes one import.
 
 ## Japanese input
 
@@ -138,12 +146,13 @@ With pytest installed (`python-pytest` on Arch, `pip install pytest` in a venv):
 
 ```sh
 python -m pytest
-xvfb-run -a -s "-screen 0 1400x1000x24" env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
+xvfb-run -a -s "-screen 0 1400x1000x24" \
+    env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-351 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+367 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
-`python scripts/check_buttons.py` clicks through every control of both versions on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib and Pillow, and GTK 4 and PySide6 in the same Python: `pyside6`, `python-xlib` and `python-pillow` on Arch, elsewhere a `--system-site-packages` venv with `pip install PySide6-Essentials python-xlib pillow`.
+`python scripts/check_buttons.py` clicks through every control of both versions on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 
 ## Limits
 
