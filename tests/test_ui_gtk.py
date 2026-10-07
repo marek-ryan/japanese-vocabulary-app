@@ -16,12 +16,14 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -44,12 +46,21 @@ os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent/seito-tests"
 os.environ["GTK_A11Y"] = "none"
 os.environ["GTK_IM_MODULE"] = "simple"
 
+from seito.app import gtk_available  # noqa: E402
+
+if not gtk_available():
+    pytest.skip(
+        "needs PyGObject with GTK 4.12 and libadwaita 1.5 or newer",
+        allow_module_level=True,
+    )
+
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("GdkX11", "4.0")
 gi.require_version("Graphene", "1.0")
+gi.require_version("Pango", "1.0")
 from gi.repository import (  # noqa: E402
     Adw,
     Gdk,
@@ -58,11 +69,14 @@ from gi.repository import (  # noqa: E402
     GLib,
     Graphene,
     Gtk,
+    Pango,
 )
 
 from seito import ui_gtk  # noqa: E402
+from seito.labels import MAX_ANSWER_LENGTH  # noqa: E402
 from seito.paths import DB_NAME  # noqa: E402
 from seito.session import Settings  # noqa: E402
+from seito.srs import Progress  # noqa: E402
 from seito.store import Mode, Store, StoreError  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -643,7 +657,17 @@ def test_length_buttons_and_typed_length(ui):
     ui.click(minus)
     assert row.get_value() == 19
 
-    ui.fill(find(row, Gtk.Text)[0], "3")
+    # Text that isn't a length puts the last one back rather than 1.
+    text = find(row, Gtk.Text)[0]
+    ui.fill(text, "abc")
+    ui.key("Tab")
+    assert row.get_value() == 19
+    ui.fill(text, "")
+    ui.key("BackSpace")
+    ui.key("Tab")
+    assert row.get_value() == 19
+
+    ui.fill(text, "3")
     ui.click(ui.window.start_button)
     ui.wait_for_page("study")
     assert ui.window.session.total == 3
@@ -704,6 +728,28 @@ def test_nothing_to_study_message_and_escape(ui):
     ui.key("Escape")
     ui.wait_for_no_dialog()
     assert ui.page() == "start"
+
+
+@pytest.mark.parametrize("opened", ["progress", "alert"])
+def test_ctrl_w_closes_a_dialog_and_ctrl_q_the_window(ui, opened):
+    window = ui.window
+
+    def open_dialog() -> None:
+        if opened == "progress":
+            ui.click(window.progress_button)
+            ui.wait_for_dialog(ui_gtk.ProgressDialog)
+        else:
+            ui.click_text(window.mode_checks[Mode.DIFFICULT])
+            ui.click(window.start_button)
+            ui.wait_for_dialog(Adw.AlertDialog)
+
+    open_dialog()
+    ui.key("w", "Control_L")
+    ui.wait_for_no_dialog()
+    assert window.get_mapped()
+    open_dialog()
+    ui.key("q", "Control_L")
+    wait_until(lambda: not window.get_visible(), what="the window to close")
 
 
 # ----------------------------------------------------------------------
@@ -985,9 +1031,11 @@ def test_progress_dialog_with_history(demo_ui):
     )
     assert percents and all(label.get_xalign() == 0 for label in percents)
 
+    # libadwaita 1.5 sends this button to window.close.
     close = find(dialog, Gtk.Button, lambda b: b.has_css_class("close"))[0]
     demo_ui.click(close)
     demo_ui.wait_for_no_dialog()
+    assert window.get_mapped()
 
     demo_ui.click(window.progress_button)
     dialog = demo_ui.wait_for_dialog(ui_gtk.ProgressDialog)
@@ -1028,6 +1076,25 @@ def test_progress_dialog_before_and_after_the_first_session(ui):
     assert dialog.table.get_model().get_n_items() == 1
 
 
+def test_progress_scrolls_in_a_quarter_screen_window(app, demo_ctx, xinput):
+    driver = open_driver(app, demo_ctx, xinput, size=(683, 384))
+    try:
+        driver.click(driver.window.progress_button)
+        dialog = driver.wait_for_dialog(ui_gtk.ProgressDialog)
+        position = dialog.scroller.get_vadjustment()
+        # Opened at the top, with the history further down.
+        assert position.get_value() == 0
+        assert position.get_upper() > position.get_page_size()
+        position.set_value(position.get_upper())
+        pump(0.3)
+        found, bounds = dialog.table.compute_bounds(dialog)
+        assert found
+        assert bounds.get_y() + bounds.get_height() <= dialog.get_height()
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
 def test_chart_follows_the_theme(demo_ui):
     manager = Adw.StyleManager.get_default()
     demo_ui.click(demo_ui.window.progress_button)
@@ -1040,7 +1107,12 @@ def test_chart_follows_the_theme(demo_ui):
     def tick_colour(figure) -> str:
         return figure.axes[0].yaxis.get_major_ticks()[0].label1.get_color()
 
+    def ring_colour(figure) -> str:
+        return figure.axes[0].lines[-1].get_markeredgecolor()
+
     assert tick_colour(light) != tick_colour(dark)
+    # The markers are ringed in the new window colour, not the old one.
+    assert ring_colour(dark) == ui_gtk._surface_hex() != ring_colour(light)
     assert light.patch.get_alpha() == 0 and dark.patch.get_alpha() == 0
     dialog.close()
     demo_ui.wait_for_no_dialog()
@@ -1130,8 +1202,8 @@ def test_failed_history_row_still_shows_the_results(ui, monkeypatch):
 
 
 def test_unreadable_data_folder_blanks_the_numbers(app, ctx, xinput):
-    ctx.data_dir.mkdir(parents=True)
-    (ctx.data_dir / DB_NAME).write_bytes(b"not a database" * 300)
+    ctx.store.data_dir.mkdir(parents=True)
+    (ctx.store.data_dir / DB_NAME).write_bytes(b"not a database" * 300)
     driver = open_driver(app, ctx, xinput)
     try:
         dialog = driver.wait_for_dialog(Adw.AlertDialog)
@@ -1149,16 +1221,17 @@ def test_unreadable_data_folder_blanks_the_numbers(app, ctx, xinput):
 
 
 def run_families(label: Gtk.Label) -> set[str]:
-    """The fonts Pango picked for the runs of a label's text."""
-    families = set()
-    run_iter = label.get_layout().get_iter()
-    while True:
-        run = run_iter.get_run_readonly()
-        if run is not None:
-            font = run.item.analysis.font
-            families.add(font.describe().get_family())
-        if not run_iter.next_run():
-            return families
+    """The fonts Pango picks for a label's text.
+
+    The text is itemized afresh: reading the font of a laid-out run
+    crashes PyGObject 3.48, the version on Ubuntu 24.04.
+    """
+    text = label.get_label()
+    items = Pango.itemize(
+        label.get_pango_context(), text, 0, len(text.encode()),
+        Pango.AttrList(), None,
+    )
+    return {item.analysis.font.describe().get_family() for item in items}
 
 
 def test_kanji_use_a_japanese_font(ui):
@@ -1182,7 +1255,7 @@ def test_long_answer_keeps_the_window_size(ui):
     ui.answer("x" * 92)
     pump(0.3)
     shown = window.feedback_values["answer"].get_label()
-    assert shown == "x" * ui_gtk.MAX_ANSWER_LENGTH
+    assert shown == "x" * MAX_ANSWER_LENGTH
     assert window.get_width() == width
     minimum, _natural, _, _ = window.feedback_values["answer"].measure(
         Gtk.Orientation.HORIZONTAL, -1,
@@ -1192,12 +1265,12 @@ def test_long_answer_keeps_the_window_size(ui):
 
 def test_data_folder_problem_is_shown(ui):
     ctx = ui.window.ctx
-    ctx.data_dir.parent.mkdir(parents=True, exist_ok=True)
-    ctx.data_dir.write_text("a file where the data folder should be")
+    ctx.store.data_dir.parent.mkdir(parents=True, exist_ok=True)
+    ctx.store.data_dir.write_text("a file where the data folder should be")
     ui.click(ui.window.start_button)
     dialog = ui.wait_for_dialog(Adw.AlertDialog)
     assert dialog.get_heading() == "Problem with the data folder"
-    assert str(ctx.data_dir) in dialog.get_body()
+    assert str(ctx.store.data_dir) in dialog.get_body()
     ui.click(button(dialog, "OK"))
     ui.wait_for_no_dialog()
     assert ui.page() == "start"
@@ -1209,12 +1282,32 @@ def test_data_folder_problem_is_shown(ui):
 
 
 def test_second_activation_reuses_the_window(app, ui):
+    studied = ui.window.start_stats["studied"]
+    assert studied.get_label() == "0"
+    ui.window.ctx.store.save_progress(Progress(word_id=1, seen=1))
     again = ui_gtk.open_window(app, ui.window.ctx)
     assert again is ui.window
     windows = [
         w for w in app.get_windows() if isinstance(w, ui_gtk.SeitoWindow)
     ]
     assert windows == [ui.window]
+    # Launching Seito again reads the counts again.
+    assert studied.get_label() == "1"
+
+
+def test_counts_are_read_again_on_a_new_day(ui, clock):
+    window = ui.window
+    tomorrow = clock().date() + timedelta(days=1)
+    window.ctx.store.save_progress(
+        Progress(word_id=1, interval=1, reps=1, due=tomorrow, seen=1),
+    )
+    assert window.is_active()
+    # The same day: nothing to read again.
+    window.notify("is-active")
+    assert window.start_stats["due"].get_label() == "0"
+    clock.advance(days=1)
+    window.notify("is-active")
+    assert window.start_stats["due"].get_label() == "1"
 
 
 def test_run_returns_when_the_window_closes(ctx, xinput, data_dir):
@@ -1343,7 +1436,9 @@ def test_process_exits_quickly_after_progress_was_opened(
 
 
 SIGNAL_DRIVER = """
-import os, signal, sys
+import faulthandler, os, signal, sys
+# A hang shows where it is stuck instead of only timing out.
+faulthandler.dump_traceback_later(30, exit=True)
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -1368,7 +1463,8 @@ sys.exit(main(["--ui", "gtk", "--data-dir", sys.argv[1]]))
 """
 
 
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+# SIGHUP is what closing the terminal Seito was started from sends.
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGHUP"])
 def test_a_signal_saves_the_session_and_exits(tmp_path, name):
     script = tmp_path / "signal_driver.py"
     script.write_text(SIGNAL_DRIVER)
@@ -1408,7 +1504,7 @@ from pathlib import Path
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import GLib, Gtk
+from gi.repository import Gio, GLib, Gtk
 from seito.app import main
 from seito.ui_gtk import SeitoWindow
 
@@ -1421,7 +1517,10 @@ def windows():
 def wait_for_window():
     if not windows():
         return True
-    print("window", windows()[0].ctx.data_dir, flush=True)
+    print("window", windows()[0].ctx.store.data_dir, flush=True)
+    Gio.Application.get_default().connect_after(
+        "activate", lambda _app: print("activated", flush=True),
+    )
     GLib.timeout_add(100, wait_for_release)
     return False
 
@@ -1487,11 +1586,14 @@ def test_each_data_folder_gets_its_own_window(tmp_path, session_bus):
         assert line and line[0] == "window", second.stderr.read()
         assert line[1] == str(tmp_path / "second")
 
-        # The same folder again goes to the window already open.
+        # The same folder again goes to the window already open. That
+        # instance may hear of it a little after the new one has exited.
         again = launch("first")
         out, _ = again.communicate(timeout=30)
         assert again.returncode == 0
         assert "window" not in out
+        ready, _, _ = select.select([first.stdout], [], [], 30)
+        assert ready and first.stdout.readline().strip() == "activated"
         assert first.poll() is None and second.poll() is None
     finally:
         release.touch()

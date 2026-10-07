@@ -9,13 +9,13 @@ nothing.
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import logging
 import signal
 import sys
 import traceback
 from collections.abc import Callable
+from datetime import date
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import gi
@@ -33,7 +33,6 @@ from gi.repository import (  # noqa: E402
 )
 
 from seito import labels  # noqa: E402
-from seito.labels import percent_text  # noqa: E402
 from seito.session import (  # noqa: E402
     MAX_LENGTH,
     MIN_LENGTH,
@@ -61,8 +60,6 @@ JAPANESE_FONTS = (
     "IPAexGothic",
     "IPAGothic",
 )
-# Longer than any word in the list, short enough to show in full.
-MAX_ANSWER_LENGTH = 40
 # Tall enough for the whole start page. On a shorter screen the window gets
 # less and the page scrolls, with Start still in view below it.
 PREFERRED_HEIGHT = 860
@@ -164,6 +161,46 @@ def _install_close_hook() -> None:
         _close_hook_installed = True
 
 
+def _add_close_keys(widget: Gtk.Widget, window: Gtk.Window) -> None:
+    """Ctrl+W runs window.close from `widget`, Ctrl+Q closes `window`.
+
+    On the widget rather than as application accels, which newer
+    libadwaita doesn't fire while a dialog is open and 1.5 sends to the
+    window behind the dialog.
+    """
+
+    def quit_window(*_args: Any) -> bool:
+        window.close()
+        return True
+
+    keys = Gtk.ShortcutController()
+    keys.add_shortcut(Gtk.Shortcut(
+        trigger=Gtk.ShortcutTrigger.parse_string("<Control>w"),
+        action=Gtk.NamedAction.new("window.close"),
+    ))
+    keys.add_shortcut(Gtk.Shortcut(
+        trigger=Gtk.ShortcutTrigger.parse_string("<Control>q"),
+        action=Gtk.CallbackAction.new(quit_window),
+    ))
+    widget.add_controller(keys)
+
+
+def _close_like_a_window(dialog: Adw.Dialog, window: Gtk.Window) -> None:
+    """Make window.close inside a dialog close the dialog.
+
+    libadwaita 1.5 wires the close button of a dialog's header bar to
+    window.close, which with the close hook above would close the main
+    window. Ctrl+W in the dialog goes the same way, Ctrl+Q still closes
+    the window.
+    """
+    close = Gio.SimpleAction.new("close", None)
+    close.connect("activate", lambda *_args: dialog.close())
+    actions = Gio.SimpleActionGroup()
+    actions.add_action(close)
+    dialog.insert_action_group("window", actions)
+    _add_close_keys(dialog, window)
+
+
 def _unix_signal_add(
     priority: int, number: int, handler: Callable[[], bool],
 ) -> int:
@@ -261,16 +298,8 @@ class HistoryItem(GObject.Object):
         self.record = record
 
 
-# For each of labels.HISTORY_COLUMNS: the cell text and whether it is a
-# number.
-HistoryCell = tuple[Callable[[SessionRecord], str], bool]
-HISTORY_CELLS: tuple[HistoryCell, ...] = (
-    (lambda record: record.finished.strftime("%Y-%m-%d %H:%M"), False),
-    (lambda record: record.mode_label, False),
-    (lambda record: str(record.words), True),
-    (lambda record: str(record.mistakes), True),
-    (lambda record: percent_text(record.percent), True),
-)
+# Which of labels.HISTORY_COLUMNS hold numbers.
+HISTORY_NUMERIC = (False, False, True, True, True)
 
 
 class SeitoWindow(Adw.ApplicationWindow):
@@ -282,6 +311,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         self.session: Session | None = None
         self.overview: Overview | None = None
         self._error_dialog: Adw.AlertDialog | None = None
+        self._counts_day: date | None = None
         self.set_default_size(720, self._default_height())
 
         self.title_widget = Adw.WindowTitle(title=ctx.title)
@@ -306,6 +336,8 @@ class SeitoWindow(Adw.ApplicationWindow):
         self._apply_settings(ctx.settings)
         self._show_page("start")
         self.start_button.grab_focus()
+        self.connect("notify::is-active", self.on_active_changed)
+        _add_close_keys(self, self)
         _install_css(self.get_display())
         _install_close_hook()
 
@@ -345,12 +377,15 @@ class SeitoWindow(Adw.ApplicationWindow):
             session_group.add(_option_row(check))
             self.mode_checks[mode] = check
 
+        # Text that isn't a length in range puts the last value back, as in
+        # the Qt version, instead of becoming 1.
         self.length_row = Adw.SpinRow(
             title=labels.LENGTH,
             adjustment=Gtk.Adjustment(
                 lower=MIN_LENGTH, upper=MAX_LENGTH,
                 step_increment=1, page_increment=5,
             ),
+            update_policy=Gtk.SpinButtonUpdatePolicy.IF_VALID,
         )
         session_group.add(self.length_row)
 
@@ -453,7 +488,7 @@ class SeitoWindow(Adw.ApplicationWindow):
 
         self.answer_entry = Gtk.Entry(
             xalign=0.5,
-            max_length=MAX_ANSWER_LENGTH,
+            max_length=labels.MAX_ANSWER_LENGTH,
             input_hints=Gtk.InputHints.NO_SPELLCHECK,
             css_classes=["seito-answer"],
         )
@@ -475,7 +510,9 @@ class SeitoWindow(Adw.ApplicationWindow):
             orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=12,
             visible=False, css_classes=["card", "seito-feedback"],
         )
-        self.feedback_status = Gtk.Label(xalign=0, css_classes=["heading"])
+        self.feedback_status = Gtk.Label(
+            xalign=0, wrap=True, css_classes=["heading"],
+        )
         self.feedback.append(self.feedback_status)
         grid = Gtk.Grid(column_spacing=18, row_spacing=6)
         self.feedback_values: dict[str, Gtk.Label] = {}
@@ -560,25 +597,17 @@ class SeitoWindow(Adw.ApplicationWindow):
 
     def settings_from_controls(self) -> Settings:
         """The start page's choices. Raises InvalidRange for bad ranks."""
-        mode = self.selected_mode()
         self.length_row.update()
-        settings = dataclasses.replace(
-            self.ctx.settings,
-            mode=mode,
-            length=int(self.length_row.get_value()),
-            categories=frozenset(
+        return self.ctx.form_settings(
+            self.selected_mode(),
+            int(self.length_row.get_value()),
+            (
                 number for number, check in self.category_checks.items()
                 if check.get_active()
             ),
+            self.from_entry.get_text(),
+            self.to_entry.get_text(),
         )
-        if mode is Mode.RANGE:
-            start, end = self.ctx.parse_range(
-                self.from_entry.get_text(), self.to_entry.get_text(),
-            )
-            settings = dataclasses.replace(
-                settings, range_start=start, range_end=end,
-            )
-        return settings
 
     @guarded
     def refresh_start(self) -> None:
@@ -587,6 +616,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         If they can't be read, the tiles show "-" rather than zeros, which
         would look like lost progress, and the error goes to a dialog.
         """
+        self._counts_day = self.ctx.today()
         try:
             overview = self.ctx.overview()
         except Exception:
@@ -598,11 +628,9 @@ class SeitoWindow(Adw.ApplicationWindow):
             self._update_mode_rows()
             raise
         self.overview = overview
-        stats = self.start_stats
-        stats["due"].set_label(str(overview.due))
-        stats["new"].set_label(str(overview.new_today))
-        stats["studied"].set_label(str(overview.studied))
-        stats["accuracy"].set_label(percent_text(overview.accuracy))
+        values = labels.overview_values(overview)
+        for key, label in self.start_stats.items():
+            label.set_label(values[key])
         for info in overview.categories:
             if info.number in self.category_checks:
                 self.category_checks[info.number].set_label(info.label)
@@ -610,6 +638,16 @@ class SeitoWindow(Adw.ApplicationWindow):
                     labels.new_count(info),
                 )
         self._update_mode_rows()
+
+    @guarded
+    def on_active_changed(self, _window: Gtk.Window, _pspec: Any) -> None:
+        """Bring the start page's counts up to date on a new day."""
+        if (
+            self.is_active()
+            and self.stack.get_visible_child_name() == "start"
+            and self._counts_day != self.ctx.today()
+        ):
+            self.refresh_start()
 
     @guarded
     def on_mode_toggled(self, _check: Gtk.CheckButton) -> None:
@@ -640,15 +678,17 @@ class SeitoWindow(Adw.ApplicationWindow):
         )
 
     def _show_feedback(self, result: AnswerResult) -> None:
+        state = labels.answer_state(result)
         status = self.feedback_status
-        status.set_label("Correct" if result.correct else "Wrong")
-        status.remove_css_class("error" if result.correct else "success")
-        status.add_css_class("success" if result.correct else "error")
+        status.set_label(labels.verdict(result))
+        status.remove_css_class("success" if state == "wrong" else "error")
+        status.add_css_class("error" if state == "wrong" else "success")
 
         shown, others = labels.feedback_words(self.ctx.words, result)
         values = self.feedback_values
         values["expected"].set_label(shown.display)
-        if result.correct:
+        # Large when there is a word to learn from it.
+        if state == "correct":
             values["expected"].remove_css_class("title-2")
         else:
             values["expected"].add_css_class("title-2")
@@ -710,15 +750,9 @@ class SeitoWindow(Adw.ApplicationWindow):
         title, description = labels.results_text(summary)
         self.results_page.set_title(title)
         self.results_page.set_description(description)
-        values = self.result_values
-        values["words"].set_label(
-            str(summary.words) if summary.completed
-            else f"{summary.words} of {summary.total}"
-        )
-        values["first_try"].set_label(str(summary.first_try))
-        values["answers"].set_label(str(summary.answers))
-        values["mistakes"].set_label(str(summary.mistakes))
-        values["percent"].set_label(percent_text(summary.percent))
+        values = labels.result_values(summary)
+        for key, label in self.result_values.items():
+            label.set_label(values[key])
         self.title_widget.set_subtitle("")
         self._show_page("results")
         # The stack hands the focus on to the new page. Drop it, so a fast
@@ -804,6 +838,7 @@ class SeitoWindow(Adw.ApplicationWindow):
                 ),
             ))
         dialog.connect("response", self.on_message_closed)
+        _close_like_a_window(dialog, self)
         self._error_dialog = dialog
         dialog.present(self)
         return dialog
@@ -846,11 +881,9 @@ class ProgressDialog(Adw.Dialog):
         three = GObject.Value(GObject.TYPE_UINT, 3)
         narrow.add_setter(stats, "max-children-per-line", three)
         self.add_breakpoint(narrow)
-        values["studied"].set_label(str(overview.studied))
-        values["mastered"].set_label(str(overview.mastered))
-        values["due"].set_label(str(overview.due))
-        values["difficult"].set_label(str(overview.difficult))
-        values["accuracy"].set_label(percent_text(overview.accuracy))
+        numbers = labels.overview_values(overview)
+        for key, label in values.items():
+            label.set_label(numbers[key])
         content.append(stats)
 
         if history:
@@ -865,9 +898,17 @@ class ProgressDialog(Adw.Dialog):
                 vexpand=True,
             ))
 
-        view = Adw.ToolbarView(content=content)
+        # A quarter-screen window is too short for the chart and the
+        # history, so the content scrolls. It stays at the top when the
+        # dialog puts the focus on the first history row.
+        self.scroller = Gtk.ScrolledWindow(
+            child=Gtk.Viewport(child=content, scroll_to_focus=False),
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        view = Adw.ToolbarView(content=self.scroller)
         view.add_top_bar(Adw.HeaderBar())
         self.set_child(view)
+        _close_like_a_window(self, window)
         self.connect("map", self.on_map)
         self.connect("unmap", self.on_unmap)
 
@@ -885,12 +926,12 @@ class ProgressDialog(Adw.Dialog):
             tab_behavior=Gtk.ListTabBehavior.ITEM,
             css_classes=["data-table"],
         )
-        for title, (text, numeric) in zip(
-            labels.HISTORY_COLUMNS, HISTORY_CELLS, strict=True,
+        for column, (title, numeric) in enumerate(
+            zip(labels.HISTORY_COLUMNS, HISTORY_NUMERIC, strict=True),
         ):
             factory = Gtk.SignalListItemFactory()
             factory.connect("setup", self.on_cell_setup, numeric)
-            factory.connect("bind", self.on_cell_bind, text)
+            factory.connect("bind", self.on_cell_bind, column)
             self.table.append_column(
                 Gtk.ColumnViewColumn(title=title, factory=factory, expand=True)
             )
@@ -917,9 +958,10 @@ class ProgressDialog(Adw.Dialog):
         self,
         _factory: Gtk.SignalListItemFactory,
         item: Gtk.ListItem,
-        text: Callable[[SessionRecord], str],
+        column: int,
     ) -> None:
-        item.get_child().set_label(text(item.get_item().record))
+        record = item.get_item().record
+        item.get_child().set_label(labels.history_cells(record)[column])
 
     def _make_chart(self) -> Gtk.Widget:
         try:
@@ -974,16 +1016,27 @@ class ProgressDialog(Adw.Dialog):
 
     @guarded
     def on_dark_changed(self, _manager: Adw.StyleManager, _pspec: Any) -> None:
+        # The new theme's colours apply from the next turn of the main
+        # loop, and the markers are ringed in the window colour.
+        GLib.idle_add(self._redraw_chart)
+
+    @guarded
+    def _redraw_chart(self) -> bool:
         self.show_chart()
+        return GLib.SOURCE_REMOVE
 
 
 def open_window(app: Adw.Application, ctx: AppContext) -> SeitoWindow:
-    """Show the main window, creating it the first time."""
+    """Show the main window, creating it the first time.
+
+    A window already open has its counts read again, since it may have
+    been open since yesterday.
+    """
     window = app.get_active_window()
     if isinstance(window, SeitoWindow):
         window.present()
+        window.refresh_start()
         return window
-    app.set_accels_for_action("window.close", ["<Control>w", "<Control>q"])
     window = SeitoWindow(app, ctx)
     window.present()
     window.refresh_start()
@@ -993,9 +1046,10 @@ def open_window(app: Adw.Application, ctx: AppContext) -> SeitoWindow:
 def run(ctx: AppContext) -> int:
     """Run the app until its window is closed and return the exit code.
 
-    SIGTERM, as sent at logout or by kill, quits the main loop like closing
-    the window, so the running session is still saved. Ctrl+C is handled by
-    PyGObject, which quits and then raises KeyboardInterrupt.
+    SIGTERM, as sent at logout or by kill, and SIGHUP, as sent when the
+    terminal it was started from closes, quit the main loop like closing
+    the window, so the running session is still saved. Ctrl+C is handled
+    by PyGObject, which quits and then raises KeyboardInterrupt.
     """
     app = Adw.Application(application_id=ctx.app_id)
     failed: list[BaseException] = []
@@ -1008,17 +1062,24 @@ def run(ctx: AppContext) -> int:
             log.exception("Can't open the main window")
             failed.append(error)
 
-    def on_sigterm() -> bool:
-        signals.append(signal.SIGTERM)
-        app.quit()
-        return GLib.SOURCE_CONTINUE
+    def quit_on(number: int) -> Callable[[], bool]:
+        def handler() -> bool:
+            signals.append(number)
+            app.quit()
+            return GLib.SOURCE_CONTINUE
+
+        return handler
 
     app.connect("activate", on_activate)
-    watch = _unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_sigterm)
+    watches = [
+        _unix_signal_add(GLib.PRIORITY_DEFAULT, number, quit_on(number))
+        for number in (signal.SIGTERM, signal.SIGHUP)
+    ]
     try:
         status = app.run(ctx.argv)
     finally:
-        GLib.source_remove(watch)
+        for watch in watches:
+            GLib.source_remove(watch)
     if failed:
         return 1
     return 128 + signals[0] if signals else status

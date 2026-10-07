@@ -18,8 +18,9 @@ inside the output folder, so the learner's own progress is never touched.
     python scripts/check_buttons.py
     python scripts/check_buttons.py --ui gtk --size 1366x768 --out /tmp/run
 
-Needs Xvfb, xvfb-run, dbus-daemon, python-xlib and Pillow. The exit code
-is 0 when every check passed.
+Needs Xvfb, xvfb-run, dbus-daemon, python-xlib and Pillow, and for both
+versions GTK 4 and PySide6 in the Python that runs it. The exit code is 0
+when every check passed.
 """
 
 from __future__ import annotations

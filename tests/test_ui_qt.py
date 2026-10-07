@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,7 @@ from PySide6.QtWidgets import (
 
 from seito import labels, ui_qt
 from seito.paths import DB_NAME
+from seito.srs import Progress
 from seito.store import Mode, Store, StoreError
 
 REPO = Path(__file__).resolve().parents[1]
@@ -279,6 +281,23 @@ def test_start_screen_shows_overview(demo_window, demo_ctx):
     assert page.category_counts[5].text() == "200 new"
 
 
+def test_counts_are_read_again_on_a_new_day(qapp, window, ctx, clock):
+    tomorrow = clock().date() + timedelta(days=1)
+    ctx.store.save_progress(
+        Progress(word_id=1, interval=1, reps=1, due=tomorrow, seen=1),
+    )
+    due = window.start_page.stats["due"].value_label
+    window.activateWindow()
+    qapp.processEvents()
+    assert window.isActiveWindow()
+    # The same day: nothing to read again.
+    QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+    assert due.text() == "0"
+    clock.advance(days=1)
+    QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+    assert due.text() == "1"
+
+
 def test_mode_radios_toggle_from_their_text(window):
     page = window.start_page
     assert page.mode is Mode.SRS
@@ -311,6 +330,13 @@ def test_session_length_arrows_and_typing(window, ctx):
     click_spin_arrow(spin, up=False)
     assert spin.value() == 19
     type_into(spin, "4")
+    assert spin.value() == 4
+    # As typed with a Japanese input method left on.
+    spin.selectAll()
+    ime_commit(spin.lineEdit(), "１２")
+    assert spin.value() == 12
+    spin.selectAll()
+    ime_commit(spin.lineEdit(), "４")
     assert spin.value() == 4
     click(window.start_page.start_button)
     assert window.stack.currentWidget() is window.study_page
@@ -384,6 +410,17 @@ def test_no_categories_and_nothing_due(window):
     click_ok(window)
 
 
+def test_closing_the_window_with_a_message_open_quits(qapp, window):
+    click_text(window.start_page.category_boxes[1])
+    click(window.start_page.start_button)
+    box = window.message
+    assert box.isVisible() and not box.isModal()
+    window.close()
+    qapp.processEvents()
+    assert not window.isVisible()
+    assert window.message is None
+
+
 def test_unwritable_data_folder_on_start(window, data_dir):
     data_dir.parent.mkdir(parents=True, exist_ok=True)
     data_dir.write_text("not a folder")
@@ -431,7 +468,7 @@ def test_submit_button_and_wrong_answer(window):
     ime_commit(page.answer_edit, "ちがう")
     click(page.submit_button)
 
-    assert session.mistakes == 1 and session.remaining == 3
+    assert session.mistakes == 1 and session.done == 0
     assert page.verdict_label.text() == "Wrong"
     assert page.feedback_card.property("state") == "wrong"
     assert page.expected_label.property("state") == "wrong"
@@ -720,6 +757,15 @@ def test_progress_opens_once(demo_window):
     assert demo_window.progress_dialog is first
 
 
+def test_open_progress_counts_follow_each_answer(qapp, window):
+    click(window.start_page.progress_button)
+    tiles = window.progress_dialog.stats.tiles
+    assert tiles["studied"].value_label.text() == "0"
+    start_range(window, 1, 2)
+    answer(window, window.study_page.session.current.kana)
+    assert tiles["studied"].value_label.text() == "1"
+
+
 def test_open_progress_follows_new_sessions(qapp, window, ctx):
     click(window.start_page.progress_button)
     dialog = window.progress_dialog
@@ -769,10 +815,10 @@ def test_long_answer_does_not_widen_the_window(qapp, window):
     start_range(window, 1, 3)
     edit = window.study_page.answer_edit
     ime_commit(edit, "x" * 92)
-    assert len(edit.text()) == ui_qt.MAX_ANSWER_LENGTH
+    assert len(edit.text()) == labels.MAX_ANSWER_LENGTH
     press(edit, Qt.Key.Key_Return)
     label = window.study_page.answer_label
-    assert label.text().replace("\u200b", "") == "x" * ui_qt.MAX_ANSWER_LENGTH
+    assert label.text().replace("\u200b", "") == "x" * labels.MAX_ANSWER_LENGTH
     assert label.minimumSizeHint().width() < 100
     assert window.width() == 560
 
@@ -1022,14 +1068,22 @@ sys.exit(app.main(["--ui", "qt", "--data-dir", sys.argv[1]]))
 
 
 def run_python(
-    code: str, *args: str, cwd: Path, returncode: int = 0,
+    code: str,
+    *args: str,
+    cwd: Path,
+    returncode: int = 0,
+    path: tuple[Path, ...] = (),
 ) -> tuple[str, str, float]:
-    """Run code in a fresh interpreter; return stdout, stderr, end time."""
+    """Run code in a fresh interpreter; return stdout, stderr, end time.
+
+    `path` goes on the module search path ahead of the repo.
+    """
     env = {
         **os.environ,
-        "PYTHONPATH": str(REPO),
+        "PYTHONPATH": os.pathsep.join(str(folder) for folder in (*path, REPO)),
         "QT_QPA_PLATFORM": "offscreen",
     }
+    env.pop("QT_API", None)
     process = subprocess.Popen(
         [sys.executable, "-c", code, *args],
         cwd=cwd,
@@ -1071,7 +1125,8 @@ def test_closing_after_progress_exits_quickly(tmp_path, ending):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+# SIGHUP is what closing the terminal Seito was started from sends.
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGHUP"])
 def test_a_signal_saves_the_session_and_exits(tmp_path, name):
     run_driver(tmp_path, name, returncode=128 + getattr(signal, name))
 
@@ -1097,7 +1152,6 @@ ctx = AppContext(
     store=Store(data_dir),
     sounds=Sounds(enabled=False),
     settings=Settings(),
-    data_dir=data_dir,
 )
 session = ctx.start_session(
     Settings(mode=Mode.RANGE, range_start=1, range_end=1),
@@ -1110,5 +1164,17 @@ ctx.close()
 
 
 def test_chart_canvas_uses_pyside_even_when_pyqt_is_installed(tmp_path):
-    out, _, _ = run_python(CANVAS_CHECK, str(tmp_path / "data"), cwd=tmp_path)
+    # Stand-ins that fail loudly if matplotlib picks them. A missing PyQt
+    # would only be skipped, so this works where none is installed.
+    stubs = tmp_path / "stubs"
+    for name in ("PyQt6", "PyQt5"):
+        package = stubs / name
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        (package / "QtCore.py").write_text(
+            f"raise RuntimeError('matplotlib picked {name}')\n"
+        )
+    out, _, _ = run_python(
+        CANVAS_CHECK, str(tmp_path / "data"), cwd=tmp_path, path=(stubs,),
+    )
     assert "pyside canvas True" in out

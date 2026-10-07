@@ -12,9 +12,11 @@ import re
 import signal
 import sys
 import traceback
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from datetime import date
 from functools import cache
 from types import FrameType, TracebackType
 from typing import TYPE_CHECKING
@@ -76,7 +78,6 @@ from PySide6.QtWidgets import (
 )
 
 from seito import labels
-from seito.labels import percent_text
 from seito.session import (
     MAX_LENGTH,
     MIN_LENGTH,
@@ -114,8 +115,6 @@ JAPANESE_FONTS = (
     "IPAexGothic",
     "IPAGothic",
 )
-# Longer than any word in the list, short enough to show in full.
-MAX_ANSWER_LENGTH = 40
 ZERO_WIDTH_SPACE = "\u200b"
 
 ExceptHook = Callable[
@@ -246,15 +245,20 @@ QLabel[role="verdict"] {{
     color: {t.muted};
 }}
 QLabel[role="verdict"][state="correct"] {{ color: {t.good}; }}
+QLabel[role="verdict"][state="again"] {{ color: {t.good}; }}
 QLabel[role="verdict"][state="wrong"] {{ color: {t.bad}; }}
 QLabel[role="expected"] {{ font-size: 16pt; }}
-QLabel[role="expected"][state="wrong"] {{ font-size: 22pt; font-weight: 700; }}
+QLabel[role="expected"][state="wrong"],
+QLabel[role="expected"][state="again"] {{
+    font-size: 22pt;
+    font-weight: 700;
+}}
 QFrame[role="card"] {{
     background-color: {t.card};
     border: 1px solid {t.border};
     border-radius: 12px;
 }}
-QFrame[role="card"][state="correct"] {{
+QFrame[role="card"][state="correct"], QFrame[role="card"][state="again"] {{
     background-color: {t.good_soft};
     border-color: {t.good};
 }}
@@ -602,11 +606,19 @@ class QuietSpinBox(QSpinBox):
 
     Scrolling the start page would otherwise change the session length
     whenever the pointer passed over it, and the page would not scroll.
+    Full-width digits, as typed with a Japanese input method left on,
+    count as digits.
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def validate(self, text: str, pos: int) -> object:
+        return super().validate(unicodedata.normalize("NFKC", text), pos)
+
+    def valueFromText(self, text: str) -> int:
+        return super().valueFromText(unicodedata.normalize("NFKC", text))
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if self.hasFocus():
@@ -792,10 +804,9 @@ class StartPage(QWidget):
             self._update_mode()
             raise
         self._overview = overview
-        self.stats["due"].set_value(str(overview.due))
-        self.stats["new"].set_value(str(overview.new_today))
-        self.stats["studied"].set_value(str(overview.studied))
-        self.stats["accuracy"].set_value(percent_text(overview.accuracy))
+        values = labels.overview_values(overview)
+        for key, tile in self.stats.items():
+            tile.set_value(values[key])
         for info in overview.categories:
             if info.number in self.category_boxes:
                 self.category_boxes[info.number].setText(info.label)
@@ -806,21 +817,16 @@ class StartPage(QWidget):
 
     def settings(self) -> Settings:
         """The form as Settings. Raises InvalidRange for a bad range."""
-        settings = replace(
-            self._ctx.settings,
-            mode=self.mode,
-            length=self.length_spin.value(),
-            categories=frozenset(
+        return self._ctx.form_settings(
+            self.mode,
+            self.length_spin.value(),
+            (
                 number for number, box in self.category_boxes.items()
                 if box.isChecked()
             ),
+            self.from_edit.text(),
+            self.to_edit.text(),
         )
-        if settings.mode is Mode.RANGE:
-            start, end = self._ctx.parse_range(
-                self.from_edit.text(), self.to_edit.text(),
-            )
-            settings = replace(settings, range_start=start, range_end=end)
-        return settings
 
 
 # ----------------------------------------------------------------------
@@ -831,6 +837,7 @@ class StartPage(QWidget):
 class StudyPage(QWidget):
     """Asks one word at a time and shows how the previous answer went."""
 
+    answered = Signal()
     finished = Signal(object)
     stopped_empty = Signal()
     failed = Signal(object)
@@ -860,7 +867,7 @@ class StudyPage(QWidget):
         self.answer_edit.setObjectName("answer")
         self.answer_edit.setAccessibleName("Answer")
         self.answer_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.answer_edit.setMaxLength(MAX_ANSWER_LENGTH)
+        self.answer_edit.setMaxLength(labels.MAX_ANSWER_LENGTH)
         self.answer_edit.returnPressed.connect(self.submit)
 
         self.stop_button = make_button("Stop")
@@ -873,7 +880,7 @@ class StudyPage(QWidget):
         buttons.addWidget(self.submit_button)
         buttons.addStretch(1)
 
-        self.verdict_label = make_label("", "verdict")
+        self.verdict_label = make_label("", "verdict", wrap=True)
         self.previous_label = make_label("", wrap=True)
         self.expected_label = make_label("", "expected", wrap=True)
         self.expected_label.setTextInteractionFlags(
@@ -937,7 +944,7 @@ class StudyPage(QWidget):
         self._show_current()
 
     def _set_state(self, state: str) -> None:
-        """Colour the feedback card for "idle", "correct" or "wrong"."""
+        """Colour the feedback card: "idle" or a labels.answer_state()."""
         for widget in (
             self.feedback_card, self.verdict_label, self.expected_label,
         ):
@@ -984,14 +991,15 @@ class StudyPage(QWidget):
         self.answer_edit.clear()
         if result is not None:
             self._show_feedback(result)
+            self.answered.emit()
         self._show_current()
         if session.summary is not None:
             self.finished.emit(session.summary)
 
     def _show_feedback(self, result: AnswerResult) -> None:
-        self._set_state("correct" if result.correct else "wrong")
+        self._set_state(labels.answer_state(result))
         shown, others = labels.feedback_words(self._ctx.words, result)
-        self.verdict_label.setText("Correct" if result.correct else "Wrong")
+        self.verdict_label.setText(labels.verdict(result))
         self.expected_label.setText(shown.display)
         self.also_label.setText(", ".join(others))
         self._show_also(bool(others))
@@ -1073,14 +1081,9 @@ class ResultsPage(QWidget):
         title, text = labels.results_text(summary)
         self.title_label.setText(title)
         self.subtitle_label.setText(text)
-        words = str(summary.words)
-        if not summary.completed:
-            words = f"{summary.words} of {summary.total}"
-        self.values["words"].setText(words)
-        self.values["first_try"].setText(str(summary.first_try))
-        self.values["answers"].setText(str(summary.answers))
-        self.values["mistakes"].setText(str(summary.mistakes))
-        self.values["percent"].setText(percent_text(summary.percent))
+        values = labels.result_values(summary)
+        for key, label in self.values.items():
+            label.setText(values[key])
 
 
 # ----------------------------------------------------------------------
@@ -1133,14 +1136,9 @@ class ProgressDialog(QDialog):
         layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        stats = StatGrid(labels.PROGRESS_STATS)
-        tiles = stats.tiles
-        tiles["studied"].set_value(str(overview.studied))
-        tiles["mastered"].set_value(str(overview.mastered))
-        tiles["due"].set_value(str(overview.due))
-        tiles["difficult"].set_value(str(overview.difficult))
-        tiles["accuracy"].set_value(percent_text(overview.accuracy))
-        layout.addWidget(stats)
+        self.stats = StatGrid(labels.PROGRESS_STATS)
+        self._show_counts(overview)
+        layout.addWidget(self.stats)
         if records:
             self.canvas = self._make_canvas()
             self.table = self._make_table(records)
@@ -1166,6 +1164,18 @@ class ProgressDialog(QDialog):
         old.deleteLater()
         if self.table is not None and not had_table and self.isVisible():
             fit_to_screen(self, self._preferred_size())
+
+    def update_counts(self) -> None:
+        """Read the numbers again and leave the chart and history as they are.
+
+        Those only change when a session ends, the numbers with each answer.
+        """
+        self._show_counts(self._ctx.overview())
+
+    def _show_counts(self, overview: Overview) -> None:
+        values = labels.overview_values(overview)
+        for key, tile in self.stats.tiles.items():
+            tile.set_value(values[key])
 
     def _make_canvas(self) -> FigureCanvasQTAgg:
         # matplotlib uses whichever Qt binding is already imported, else the
@@ -1205,14 +1215,7 @@ class ProgressDialog(QDialog):
         left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         header.setDefaultAlignment(left)
         for row, record in enumerate(records):
-            cells = (
-                record.finished.strftime("%Y-%m-%d %H:%M"),
-                record.mode_label,
-                str(record.words),
-                str(record.mistakes),
-                percent_text(record.percent),
-            )
-            for column, text in enumerate(cells):
+            for column, text in enumerate(labels.history_cells(record)):
                 item = QTableWidgetItem(text)
                 item.setFlags(
                     Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
@@ -1281,6 +1284,7 @@ class MainWindow(QMainWindow):
         self.progress_dialog: ProgressDialog | None = None
         self.message: QMessageBox | None = None
         self._pending_error: StoreError | None = None
+        self._counts_day: date | None = None
         self.setWindowTitle(ctx.title)
         self.setWindowIcon(app_icon())
 
@@ -1294,6 +1298,7 @@ class MainWindow(QMainWindow):
 
         self.start_page.start_requested.connect(self.start_session)
         self.start_page.progress_requested.connect(self.open_progress)
+        self.study_page.answered.connect(self._answer_saved)
         self.study_page.finished.connect(self.show_results)
         self.study_page.stopped_empty.connect(self.show_start)
         self.study_page.failed.connect(self.show_store_error)
@@ -1318,6 +1323,14 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
         if is_palette_change(event):
             self.apply_theme()
+        elif (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self.stack.currentWidget() is self.start_page
+            and self._counts_day != self.ctx.today()
+        ):
+            # Open since yesterday: today's reviews and new words differ.
+            self.refresh_start()
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -1338,6 +1351,7 @@ class MainWindow(QMainWindow):
 
     def refresh_start(self) -> None:
         """Reload the start page's numbers, or say why they can't be read."""
+        self._counts_day = self.ctx.today()
         try:
             self.start_page.refresh()
         except StoreError as error:
@@ -1388,14 +1402,22 @@ class MainWindow(QMainWindow):
         # dialog blocks.
         dialog.show()
 
-    def reload_progress(self) -> None:
+    def reload_progress(self, *, counts_only: bool = False) -> None:
         """Bring an open Progress window up to date with the history."""
-        if self.progress_dialog is None:
+        dialog = self.progress_dialog
+        if dialog is None:
             return
         try:
-            self.progress_dialog.reload()
+            if counts_only:
+                dialog.update_counts()
+            else:
+                dialog.reload()
         except StoreError as error:
             self.show_store_error(error)
+
+    def _answer_saved(self) -> None:
+        # Progress can stay open beside a session.
+        self.reload_progress(counts_only=True)
 
     def _progress_closed(self) -> None:
         self.progress_dialog = None
@@ -1422,7 +1444,9 @@ class MainWindow(QMainWindow):
         box.setInformativeText(body)
         box.finished.connect(self._message_closed)
         self.message = box
-        box.open()
+        # Not modal, like Progress, so closing the window still quits.
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.show()
         return box
 
     def _message_closed(self) -> None:
@@ -1468,8 +1492,9 @@ def prepare_application(app: QApplication, app_id: str) -> None:
 
 @contextmanager
 def quit_on_signals(app: QApplication) -> Iterator[list[int]]:
-    """Quit the event loop on SIGINT or SIGTERM, so the session is saved.
+    """Quit the event loop on SIGINT, SIGTERM or SIGHUP, saving the session.
 
+    SIGHUP is what closing the terminal the app was started from sends.
     Yields the list the signals that arrived are added to.
     """
     received: list[int] = []
@@ -1478,7 +1503,9 @@ def quit_on_signals(app: QApplication) -> Iterator[list[int]]:
         received.append(number)
         app.quit()
 
-    numbers = (signal.SIGINT, signal.SIGTERM)
+    numbers = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        numbers.append(signal.SIGHUP)
     previous = {number: signal.signal(number, handler) for number in numbers}
     # Python runs signal handlers between bytecodes only, and the event
     # loop is C++, so a timer gives Python a turn now and then.
@@ -1496,8 +1523,8 @@ def quit_on_signals(app: QApplication) -> Iterator[list[int]]:
 def run(ctx: AppContext) -> int:
     """Open the main window and run until it is closed.
 
-    A SIGINT or SIGTERM closes the app the same way, and the exit code is
-    then 128 plus the signal number, as a shell reports it.
+    A SIGINT, SIGTERM or SIGHUP closes the app the same way, and the exit
+    code is then 128 plus the signal number, as a shell reports it.
     """
     _use_own_taskbar_icon(ctx.app_id)
     app = QApplication.instance()

@@ -10,8 +10,11 @@ from seito.session import (
     SessionSummary,
 )
 from seito.srs import DIFFICULT_ACCURACY
-from seito.store import Mode
+from seito.store import Mode, SessionRecord
 from seito.words import Word, WordList
+
+# Longer than any word in the list, short enough to show in full.
+MAX_ANSWER_LENGTH = 40
 
 MODE_CHOICES = {
     # The history and the chart call it SRS, so the name is given here once.
@@ -75,6 +78,43 @@ def plural(count: int, noun: str) -> str:
 
 def percent_text(value: int | None) -> str:
     return "-" if value is None else f"{value}%"
+
+
+def overview_values(overview: Overview) -> dict[str, str]:
+    """The numbers for the START_STATS and PROGRESS_STATS tiles."""
+    return {
+        "due": str(overview.due),
+        "new": str(overview.new_today),
+        "studied": str(overview.studied),
+        "mastered": str(overview.mastered),
+        "difficult": str(overview.difficult),
+        "accuracy": percent_text(overview.accuracy),
+    }
+
+
+def result_values(summary: SessionSummary) -> dict[str, str]:
+    """The numbers for RESULT_ROWS."""
+    words = str(summary.words)
+    if not summary.completed:
+        words = f"{summary.words} of {summary.total}"
+    return {
+        "words": words,
+        "first_try": str(summary.first_try),
+        "answers": str(summary.answers),
+        "mistakes": str(summary.mistakes),
+        "percent": percent_text(summary.percent),
+    }
+
+
+def history_cells(record: SessionRecord) -> tuple[str, ...]:
+    """One history row, a cell for each of HISTORY_COLUMNS."""
+    return (
+        record.finished.strftime("%Y-%m-%d %H:%M"),
+        record.mode_label,
+        str(record.words),
+        str(record.mistakes),
+        percent_text(record.percent),
+    )
 
 
 def mistakes_text(count: int) -> str:
@@ -163,14 +203,37 @@ def results_text(summary: SessionSummary) -> tuple[str, str]:
     return title, text
 
 
+def answer_state(result: AnswerResult) -> str:
+    """How an answer went: "correct", "wrong" or "again".
+
+    "again" is a right answer that spelled another word already known, so
+    the asked word comes back.
+    """
+    if result.borrowed:
+        return "again"
+    return "correct" if result.correct else "wrong"
+
+
+def verdict(result: AnswerResult) -> str:
+    """The heading over the feedback for an answer."""
+    if result.borrowed and result.matched is not None:
+        return (
+            f"Right, that is {result.matched.japanese}. This one comes back."
+        )
+    return "Correct" if result.correct else "Wrong"
+
+
 def feedback_words(
     words: WordList, result: AnswerResult,
 ) -> tuple[Word, list[str]]:
     """The answer to show for `result`, and the others that also fit.
 
     A right answer may spell another word with the same prompt, and that
-    word is the one shown.
+    word is the one shown. When it was already known, the asked word is
+    shown instead, as that is the one to learn.
     """
+    if result.borrowed:
+        return result.word, []
     shown = result.matched or result.word
     others: list[str] = []
     for word in words.same_prompt(result.word):
