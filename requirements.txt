@@ -1,4 +1,4 @@
-matplotlib>=3.8
+matplotlib>=3.10.6
 pygame-ce>=2.5
 # Linux uses GTK 4 from the system packages. See the README for the Qt fallback.
 PySide6-Essentials>=6.8; sys_platform != "linux"
