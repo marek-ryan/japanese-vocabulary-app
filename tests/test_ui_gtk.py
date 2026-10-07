@@ -368,8 +368,8 @@ class Driver:
     def xid(self) -> int:
         return GdkX11.X11Surface.get_xid(self.window.get_surface())
 
-    def centre(self, widget: Gtk.Widget) -> Graphene.Point | None:
-        """The widget's centre in window coordinates, if a click lands on it.
+    def center(self, widget: Gtk.Widget) -> Graphene.Point | None:
+        """The widget's center in window coordinates, if a click lands on it.
 
         None while the widget is unmapped, or while something else would
         take the click at that spot, such as a dialog's backdrop or a
@@ -392,13 +392,13 @@ class Driver:
         return None
 
     def on_screen(self, widget: Gtk.Widget) -> tuple[int, int]:
-        """The widget's centre on the screen, once a click lands on it."""
+        """The widget's center on the screen, once a click lands on it."""
         wait_until(
-            lambda: self.centre(widget) is not None,
+            lambda: self.center(widget) is not None,
             what=f"{widget} to take clicks",
         )
         native = widget.get_native()
-        point = self.centre(widget)
+        point = self.center(widget)
         dx, dy = native.get_surface_transform()
         xid = GdkX11.X11Surface.get_xid(native.get_surface())
         return self.x.to_root(xid, point.x + dx, point.y + dy)
@@ -1269,7 +1269,7 @@ def test_chart_follows_the_theme(demo_ui):
         return figure.axes[0].lines[-1].get_markeredgecolor()
 
     assert tick_colour(light) != tick_colour(dark)
-    # The markers are ringed in the new window colour, not the old one.
+    # The markers are ringed in the new window color, not the old one.
     assert ring_colour(dark) == ui_gtk._surface_hex() != ring_colour(light)
     assert light.patch.get_alpha() == 0 and dark.patch.get_alpha() == 0
     dialog.close()

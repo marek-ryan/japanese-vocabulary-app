@@ -2,7 +2,7 @@
 
 Each scenario launches the real app (`main.py --ui gtk` or `--ui qt`) on a
 private Xvfb display and drives it the way a person would, through XTest:
-clicks on the centre of every button and on the text of every check box
+clicks on the center of every button and on the text of every check box
 and radio label, typing, Enter, Escape, the mouse wheel and closing the
 window. A screenshot is saved after every action.
 
@@ -918,7 +918,7 @@ class XServer:
         )
 
     def ink(self, box: Box) -> float:
-        """Share of pixels in `box` that differ from its main colour."""
+        """Share of pixels in `box` that differ from its main color."""
         image = self.grab(box)
         area = image.width * image.height
         colors = image.getcolors(area) or []
@@ -1929,7 +1929,7 @@ def run_worker(
 # ----------------------------------------------------------------------
 
 
-def summarise(runs: dict[str, list[Result] | None]) -> tuple[str, bool]:
+def summarize(runs: dict[str, list[Result] | None]) -> tuple[str, bool]:
     """A control-by-run table, the failures, and whether all passed."""
     controls: dict[str, dict[str, list[Result]]] = {}
     for run, results in runs.items():
@@ -2029,7 +2029,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             items = json.loads(report.read_text(encoding="utf-8"))
             runs[name] = [Result(**item) for item in items]
-    table, passed = summarise(runs)
+    table, passed = summarize(runs)
     print(f"\n{table}\n\nScreenshots and logs: {out}")
     return 0 if passed else 1
 

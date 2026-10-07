@@ -1057,7 +1057,7 @@ class ProgressDialog(Adw.Dialog):
             background=_surface_hex(),
             font=_font_family(self.get_settings()),
         )
-        # The background colour still rings the markers, but the figure
+        # The background color still rings the markers, but the figure
         # itself is see-through so it sits on whatever the dialog paints.
         figure.patch.set_alpha(0)
         for axes in figure.axes:
@@ -1100,8 +1100,8 @@ class ProgressDialog(Adw.Dialog):
 
     @guarded
     def on_dark_changed(self, _manager: Adw.StyleManager, _pspec: Any) -> None:
-        # The new theme's colours apply from the next turn of the main
-        # loop, and the markers are ringed in the window colour.
+        # The new theme's colors apply from the next turn of the main
+        # loop, and the markers are ringed in the window color.
         GLib.idle_add(self._redraw_chart)
 
     @guarded

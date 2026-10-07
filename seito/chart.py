@@ -69,7 +69,7 @@ MODE_NAMES = {
     Mode.RANGE: "Range",
     Mode.DIFFICULT: "Difficult",
 }
-# A second cue besides colour, so modes stay apart for colour-blind readers.
+# A second cue besides color, so modes stay apart for color-blind readers.
 MODE_MARKERS = {Mode.SRS: "o", Mode.RANGE: "s", Mode.DIFFICULT: "D"}
 # Room for one date label, so narrow windows get fewer ticks.
 INCHES_PER_TICK = 0.75
@@ -169,7 +169,7 @@ def build_progress_figure(
         records: sessions in any order; rows without answers are skipped,
             and so are sessions more than CHART_DAYS before the latest.
         dark: use the dark palette.
-        background: colour behind the plot, to blend with the window.
+        background: color behind the plot, to blend with the window.
         font: the interface's font family, used when matplotlib has it.
     """
     figure = _plot(records, DARK if dark else LIGHT, background)

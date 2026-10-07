@@ -143,7 +143,7 @@ class Recorder:
         if path is None or not self.frames:
             return
         # One palette for every frame. With a palette per frame the same
-        # grey comes out a shade off from frame to frame and shows as boxes.
+        # gray comes out a shade off from frame to frame and shows as boxes.
         width, height = self.frames[0][0].size
         sheet = Image.new("RGB", (width, height * len(self.frames)))
         for index, (image, _) in enumerate(self.frames):

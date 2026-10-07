@@ -999,9 +999,9 @@ def test_stat_tiles_wrap_when_narrow(qapp):
 
 
 def wheel(widget: QWidget, notches: int) -> QWheelEvent:
-    centre = QPointF(widget.width() / 2, widget.height() / 2)
+    center = QPointF(widget.width() / 2, widget.height() / 2)
     event = QWheelEvent(
-        centre, widget.mapToGlobal(centre), QPoint(0, 0),
+        center, widget.mapToGlobal(center), QPoint(0, 0),
         QPoint(0, -120 * notches), Qt.MouseButton.NoButton,
         Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
     )
@@ -1129,12 +1129,12 @@ def test_check_boxes_are_drawn_in_theme_colours(window, dark):
     )
     image = box.grab().toImage()
     accent = QColor(window.theme.accent)
-    colours = {
+    colors = {
         image.pixelColor(x, y).name()
         for x in range(rect.left(), rect.right() + 1)
         for y in range(rect.top(), rect.bottom() + 1)
     }
-    assert accent.name() in colours
+    assert accent.name() in colors
 
 
 # ----------------------------------------------------------------------

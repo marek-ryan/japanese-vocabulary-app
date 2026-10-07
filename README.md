@@ -156,6 +156,6 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
 
 - Developed and tested on Linux. Windows runs the same Qt code and its tests run in CI, but it hasn't been tried by hand yet. macOS should work through Qt too and has not been tried.
 
-## Licence
+## License
 
 MIT

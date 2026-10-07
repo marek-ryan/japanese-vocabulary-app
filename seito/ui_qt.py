@@ -1,7 +1,7 @@
 """PySide6 interface, used on Windows and wherever GTK 4 is missing.
 
 The start, study and results screens share one window through a
-QStackedWidget. Every colour is worked out from the system palette, so the
+QStackedWidget. Every color is worked out from the system palette, so the
 window and the progress chart follow light and dark mode.
 """
 
@@ -104,8 +104,8 @@ log = logging.getLogger(__name__)
 
 CONTENT_WIDTH = 640
 ICON_COLOR = "#e94560"
-# Status colours per theme, picked to keep 4.5:1 contrast on the window
-# and card colours of common light and dark palettes.
+# Status colors per theme, picked to keep 4.5:1 contrast on the window
+# and card colors of common light and dark palettes.
 GOOD = {False: "#1a6e2e", True: "#7ad66d"}
 BAD = {False: "#b42318", True: "#ffabb3"}
 MIN_CONTRAST = 4.5
@@ -129,7 +129,7 @@ ExceptHook = Callable[
 
 
 # ----------------------------------------------------------------------
-# Colours
+# Colors
 # ----------------------------------------------------------------------
 
 
@@ -156,7 +156,7 @@ def _luminance(color: QColor) -> float:
 
 
 def contrast(first: QColor | str, second: QColor | str) -> float:
-    """WCAG contrast ratio between two colours, from 1 to 21."""
+    """WCAG contrast ratio between two colors, from 1 to 21."""
     high, low = sorted(
         (_luminance(QColor(first)), _luminance(QColor(second))),
         reverse=True,
@@ -177,7 +177,7 @@ def _readable_behind(text: QColor, background: QColor) -> QColor:
 
 @dataclass(frozen=True)
 class Theme:
-    """Stylesheet colours worked out from the system palette."""
+    """Stylesheet colors worked out from the system palette."""
 
     dark: bool
     window: str
@@ -202,7 +202,7 @@ class Theme:
         base = palette.color(role.Base)
         dark = window.lightness() < 128
         # Cards sit a little lighter than the window in both schemes, as in
-        # libadwaita, whatever the palette says about its base colour.
+        # libadwaita, whatever the palette says about its base color.
         card = _mix(window, QColor("white"), 0.06 if dark else 0.7)
         on_accent = palette.color(role.HighlightedText)
         accent = _readable_behind(on_accent, palette.color(role.Highlight))
@@ -317,7 +317,7 @@ QScrollArea {{ border: none; }}
 
 
 class IndicatorStyle(QProxyStyle):
-    """Draws check boxes and radio buttons in the theme's colours.
+    """Draws check boxes and radio buttons in the theme's colors.
 
     Fusion, which Qt uses on Linux, draws them dark on dark, so they all
     but vanish in dark mode. For the same reason dialog buttons get no
@@ -477,7 +477,7 @@ def add_shortcut(
 def clamp(
     content: QWidget | QLayout, maximum: int = CONTENT_WIDTH,
 ) -> QHBoxLayout:
-    """Centre `content` and cap its width, as Adw.Clamp does in GTK."""
+    """Center `content` and cap its width, as Adw.Clamp does in GTK."""
     if isinstance(content, QLayout):
         holder = QWidget()
         holder.setLayout(content)
@@ -882,7 +882,7 @@ class StudyPage(QWidget):
         counts.addWidget(self.mistakes_label)
 
         self.prompt_label = make_label("", "prompt", wrap=True, center=True)
-        # A centred QLineEdit hides its placeholder while focused, so the
+        # A centered QLineEdit hides its placeholder while focused, so the
         # hint lives in its own label.
         self.hint_label = make_label(
             labels.PROMPT_HINT, "muted", wrap=True, center=True,
@@ -968,7 +968,7 @@ class StudyPage(QWidget):
         self._show_current()
 
     def _set_state(self, state: str) -> None:
-        """Colour the feedback card: "idle" or a labels.answer_state()."""
+        """Color the feedback card: "idle" or a labels.answer_state()."""
         for widget in (
             self.feedback_card, self.verdict_label, self.expected_label,
         ):

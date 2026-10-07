@@ -415,9 +415,9 @@ def _demo_answer(
     if rng.random() < chance:
         session.submit(word.kana if rng.random() < 0.7 else word.japanese)
         return
-    neighbours = session.words.in_categories([word.category])
+    neighbors = session.words.in_categories([word.category])
     for _ in range(5):
-        guess = rng.choice(neighbours).kana
+        guess = rng.choice(neighbors).kana
         if session.words.match(word, guess) is None:
             session.submit(guess)
             return
