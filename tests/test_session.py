@@ -1,0 +1,731 @@
+import random
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+
+import pytest
+
+from seito.session import (
+    InvalidRange,
+    NothingToStudy,
+    SessionError,
+    Settings,
+    build_overview,
+    parse_range,
+    start_session,
+)
+from seito.srs import Progress
+from seito.store import Mode, StoreError
+
+RANGE_1_10 = Settings(mode=Mode.RANGE, range_start=1, range_end=10)
+
+
+def begin(words, store, clock, settings, seed=1):
+    return start_session(
+        words, store, settings, clock=clock, rng=random.Random(seed),
+    )
+
+
+def answer_all(session, clock=None):
+    """Type every word correctly until the session ends."""
+    while (word := session.current) is not None:
+        session.submit(word.kana)
+        if clock is not None:
+            clock.advance(seconds=5)
+
+
+def asked_order(session):
+    """Answer every word right and return the ids in the order asked."""
+    asked = []
+    while (word := session.current) is not None:
+        asked.append(word.id)
+        session.submit(word.kana)
+    return asked
+
+
+def learned(word_id, due, **fields):
+    return Progress(
+        word_id=word_id,
+        interval=fields.pop("interval", 6),
+        reps=fields.pop("reps", 2),
+        due=due,
+        last_reviewed=datetime.combine(due, datetime.min.time())
+        - timedelta(days=6),
+        seen=fields.pop("seen", 2),
+        correct=fields.pop("correct", 2),
+        wrong=fields.pop("wrong", 0),
+        **fields,
+    )
+
+
+# ----------------------------------------------------------------------
+# Range drills
+# ----------------------------------------------------------------------
+
+
+def test_range_asks_exactly_its_words_including_the_first(
+    words, store, clock,
+):
+    session = begin(words, store, clock, RANGE_1_10)
+    asked = set()
+    while (word := session.current) is not None:
+        asked.add(word.id)
+        session.submit(word.kana)
+    assert asked == set(range(1, 11))
+    assert session.summary.answers == 10
+    assert session.summary.completed
+
+
+def test_single_word_range(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=5, range_end=5)
+    session = begin(words, store, clock, settings)
+    assert session.total == 1
+    assert session.current.id == 5
+
+
+def test_duplicate_entry_is_asked_once(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=350, range_end=510)
+    session = begin(words, store, clock, settings)
+    asked = []
+    while (word := session.current) is not None:
+        asked.append(word.japanese)
+        session.submit(word.kana)
+    assert asked.count("何") == 1
+    assert len(asked) == 161 - 1
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "message"),
+    [
+        ("0", "10", "at least 1"),
+        ("1", "1001", "at most 1000"),
+        ("11", "10", "larger than To"),
+        ("-3", "10", "at least 1"),
+        ("one", "10", "whole numbers"),
+        ("", "10", "whole numbers"),
+        ("1.5", "10", "whole numbers"),
+    ],
+)
+def test_bad_ranges_are_explained(words, start, end, message):
+    with pytest.raises(InvalidRange, match=message):
+        parse_range(start, end, words)
+
+
+def test_range_fields_accept_spaces_and_full_width_digits(words):
+    assert parse_range(" 1 ", "１０", words) == (1, 10)
+
+
+@pytest.mark.parametrize("text", ["1_0", "\u0663", "+5", "1e2", "５ ０"])
+def test_range_fields_take_plain_digits_only(words, text):
+    with pytest.raises(InvalidRange, match="whole numbers"):
+        parse_range(text, "100", words)
+
+
+def test_range_settings_are_checked_too(words, store, clock):
+    with pytest.raises(InvalidRange):
+        begin(words, store, clock, replace(RANGE_1_10, range_end=2000))
+
+
+def test_range_order_is_shuffled(words, store, clock):
+    firsts = {
+        begin(words, store, clock, RANGE_1_10, seed=seed).current.id
+        for seed in range(8)
+    }
+    assert len(firsts) > 1
+
+
+def test_range_grades_only_new_or_due_words(words, store, clock):
+    today = clock().date()
+    resting = learned(1, today + timedelta(days=4))
+    due = learned(2, today)
+    store.save_progress(resting)
+    store.save_progress(due)
+
+    session = begin(words, store, clock, RANGE_1_10)
+    assert session.new_count == 8
+    assert session.review_count == 1
+    graded = {}
+    while (word := session.current) is not None:
+        result = session.submit(word.kana)
+        graded[word.id] = result.graded
+
+    assert graded[1] is False
+    assert graded[2] is True
+    assert all(graded[i] for i in range(3, 11))
+    assert store.get_progress(1) == resting
+    assert store.get_progress(2).reps == 3
+    assert store.get_progress(3).seen == 1
+
+
+# ----------------------------------------------------------------------
+# Answering
+# ----------------------------------------------------------------------
+
+
+def test_missed_word_comes_back_later(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    missed = session.current
+    result = session.submit("まちがい")
+    assert not result.correct
+    assert session.current != missed
+
+    gap = 0
+    while session.current != missed:
+        session.submit(session.current.kana)
+        gap += 1
+    assert gap == 3
+    retry = session.submit(missed.kana)
+    assert retry.correct and not retry.first_attempt
+    answer_all(session)
+    assert session.summary.answers == 11
+    assert session.summary.mistakes == 1
+    assert session.summary.first_try == 9
+
+
+def test_last_word_missed_comes_straight_back(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=7, range_end=7)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    assert not session.submit("x").finished
+    assert session.current == word
+    assert session.submit(word.japanese).finished
+
+
+def test_only_the_first_attempt_is_graded(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    first = session.submit("いいえ")
+    assert first.graded and first.first_attempt
+    second = session.submit("いく")
+    assert second.correct and not second.graded
+    progress = store.get_progress(1)
+    assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 1)
+    assert progress.interval == 1
+    assert progress.due == clock().date() + timedelta(days=1)
+
+
+def test_blank_input_is_ignored(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    word = session.current
+    for blank in ("", " ", "　", "\n"):
+        assert session.submit(blank) is None
+    assert session.current == word
+    assert session.answers == 0
+    assert store.get_progress(word.id) is None
+
+
+def test_trailing_and_full_width_spaces_are_fine(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    first = session.submit(session.current.kana + " ")
+    second = session.submit(session.current.kana + "　")
+    assert first.correct and second.correct
+    assert first.answer == first.word.kana
+
+
+def test_second_enter_after_an_answer_does_nothing(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    session.submit(session.current.kana)
+    following = session.current
+    assert session.submit("") is None
+    assert session.current == following
+    assert session.answers == 1
+    assert len(store.sessions()) == 0
+
+
+def test_katakana_typed_for_hiragana(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    assert session.submit("イク").correct
+
+
+def test_shared_prompt_reports_the_matched_word(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=395, range_end=395)
+    session = begin(words, store, clock, settings)
+    result = session.submit("つま")
+    assert result.correct
+    assert result.word.japanese == "女"
+    assert result.matched.japanese == "妻"
+    assert result.expected == "女 [おんな]"
+
+
+def test_sibling_already_credited_does_not_grade_the_other_word(
+    words, store, clock,
+):
+    # 女 and 妻 both mean "woman"; typing おんな twice shows only 女.
+    settings = Settings(mode=Mode.RANGE, range_start=395, range_end=396)
+    session = next(
+        session for seed in range(20)
+        if (session := begin(words, store, clock, settings, seed)).current.id
+        == 395
+    )
+    results = []
+    while session.current is not None:
+        results.append(session.submit("おんな"))
+    assert all(result.correct for result in results)
+    by_word = {result.word.japanese: result for result in results}
+    assert by_word["女"].graded
+    assert not by_word["妻"].graded
+    assert set(store.all_progress()) == {395}
+    assert session.summary.first_try == 2
+
+
+def test_sibling_studied_before_does_not_grade_the_other_word(
+    words, store, clock,
+):
+    # 誰 and どなた both mean "who". With 誰 studied in an earlier session,
+    # だれ shows that 誰 is known, not どなた.
+    studied = learned(89, clock().date() + timedelta(days=30))
+    store.save_progress(studied)
+    settings = Settings(mode=Mode.RANGE, range_start=721, range_end=721)
+    result = begin(words, store, clock, settings).submit("だれ")
+    assert result.correct
+    assert result.matched.id == 89
+    assert not result.graded
+    assert store.get_progress(721) is None
+    assert store.get_progress(89) == studied
+
+    again = begin(words, store, clock, settings).submit("どなた")
+    assert again.graded
+    assert store.get_progress(721).seen == 1
+
+
+def test_review_needs_its_own_spelling_once_the_sibling_is_studied(
+    words, store, clock,
+):
+    today = clock().date()
+    store.save_progress(learned(395, today + timedelta(days=30)))
+    store.save_progress(learned(396, today))
+    settings = Settings(categories=frozenset(), length=5)
+    session = begin(words, store, clock, settings)
+    assert session.current.id == 396
+    result = session.submit("おんな")
+    assert result.correct
+    assert not result.graded
+    assert store.get_progress(396) == learned(396, today)
+    assert session.is_finished
+
+
+def test_answers_after_the_end_are_ignored(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    session.submit("いく")
+    assert session.is_finished
+    assert session.current is None
+    assert session.submit("いく") is None
+    assert len(store.sessions()) == 1
+
+
+# ----------------------------------------------------------------------
+# Finishing and stopping
+# ----------------------------------------------------------------------
+
+
+def test_finished_session_is_saved_once(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    started = clock()
+    clock.advance(seconds=1)
+    session.submit("x")
+    answer_all(session, clock)
+    rows = store.sessions()
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.mode, row.range_start, row.range_end) == (Mode.RANGE, 1, 10)
+    assert (row.words, row.answers, row.mistakes) == (10, 11, 1)
+    assert row.started == started
+    assert row.finished > started
+    assert row.percent == 90
+    assert session.stop() is session.summary
+    assert len(store.sessions()) == 1
+
+
+def test_stop_saves_what_was_done(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    session.submit(session.current.kana)
+    session.submit("x")
+    summary = session.stop()
+    assert not summary.completed
+    assert (summary.words, summary.answers, summary.mistakes) == (2, 2, 1)
+    assert summary.record is not None
+    assert session.current is None
+    session.stop()
+    assert len(store.sessions()) == 1
+
+
+def test_stop_without_answers_saves_nothing(words, store, clock, data_dir):
+    session = begin(words, store, clock, RANGE_1_10)
+    summary = session.stop()
+    assert summary.record is None
+    assert not data_dir.exists()
+
+
+def fail_once(monkeypatch, target, name):
+    """Make `target.name` raise StoreError on its next call only."""
+    real = getattr(target, name)
+    calls = []
+
+    def broken(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise StoreError("disk full")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, broken)
+
+
+def test_failed_save_leaves_the_word_to_answer_again(
+    words, store, clock, monkeypatch,
+):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=3)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    fail_once(monkeypatch, store, "save_progress")
+    with pytest.raises(StoreError):
+        session.submit(word.kana)
+    assert session.current == word
+    assert (session.answers, session.done, session.mistakes) == (0, 0, 0)
+    assert store.all_progress() == {}
+
+    retry = session.submit(word.kana)
+    assert retry.word == word and retry.first_attempt and retry.graded
+    answer_all(session)
+    assert set(store.all_progress()) == {1, 2, 3}
+    summary = session.summary
+    assert (summary.words, summary.answers, summary.mistakes) == (3, 3, 0)
+
+
+def test_failed_history_row_still_ends_the_session(
+    words, store, clock, monkeypatch,
+):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    fail_once(monkeypatch, store, "add_session")
+    with pytest.raises(StoreError):
+        session.submit(session.current.kana)
+    assert session.is_finished and session.current is None
+    assert session.summary.completed and session.summary.record is None
+    assert session.submit("いく") is None
+    assert session.stop() is session.summary
+    assert store.get_progress(1).seen == 1
+    assert store.sessions() == []
+
+
+# ----------------------------------------------------------------------
+# SRS sessions
+# ----------------------------------------------------------------------
+
+
+def test_reviews_come_first(words, store, clock):
+    today = clock().date()
+    for word_id in (50, 60, 70):
+        store.save_progress(learned(word_id, today - timedelta(days=1)))
+    store.save_progress(learned(80, today + timedelta(days=3)))
+
+    session = begin(words, store, clock, Settings(length=20))
+    assert session.review_count == 3
+    assert session.new_count == 10
+    first_three = []
+    for _ in range(3):
+        first_three.append(session.current.id)
+        session.submit(session.current.kana)
+    assert sorted(first_three) == [50, 60, 70]
+
+
+def test_new_words_follow_frequency_order(words, store, clock):
+    session = begin(words, store, clock, Settings(length=20))
+    asked = []
+    while (word := session.current) is not None:
+        asked.append(word.id)
+        session.submit(word.kana)
+    assert asked == list(range(1, 11))
+
+
+def test_new_words_skip_studied_ones_and_respect_categories(
+    words, store, clock,
+):
+    store.save_progress(learned(201, clock().date() + timedelta(days=5)))
+    settings = Settings(categories=frozenset({2}), length=5)
+    session = begin(words, store, clock, settings)
+    asked = []
+    while (word := session.current) is not None:
+        asked.append(word.id)
+        session.submit(word.kana)
+    assert asked == [202, 203, 204, 205, 206]
+
+
+def test_daily_new_word_cap(words, store, clock):
+    answer_all(begin(words, store, clock, Settings(length=6)))
+    clock.advance(hours=2)
+    second = begin(words, store, clock, Settings(length=20))
+    assert second.new_count == 4
+    assert second.review_count == 0
+    answer_all(second)
+
+    clock.advance(hours=1)
+    with pytest.raises(NothingToStudy, match="new words have been started"):
+        begin(words, store, clock, Settings(length=20))
+
+    clock.advance(days=1)
+    tomorrow = begin(words, store, clock, Settings(length=20))
+    assert tomorrow.review_count == 10
+    assert tomorrow.new_count == 10
+
+
+def test_words_first_met_in_a_drill_count_towards_the_cap(
+    words, store, clock,
+):
+    drill = Settings(mode=Mode.RANGE, range_start=501, range_end=506)
+    answer_all(begin(words, store, clock, drill))
+    srs = begin(words, store, clock, Settings(length=20))
+    assert srs.new_count == 4
+    answer_all(srs)
+    with pytest.raises(NothingToStudy, match="drills included"):
+        begin(words, store, clock, Settings(length=20))
+
+
+def test_reviews_fill_the_session_before_new_words(words, store, clock):
+    today = clock().date()
+    for word_id in range(1, 26):
+        store.save_progress(learned(word_id, today - timedelta(days=2)))
+    session = begin(words, store, clock, Settings(length=20))
+    assert session.review_count == 20
+    assert session.new_count == 0
+
+
+def test_most_overdue_reviews_win(words, store, clock):
+    today = clock().date()
+    store.save_progress(learned(1, today))
+    store.save_progress(learned(2, today - timedelta(days=9)))
+    store.save_progress(learned(3, today - timedelta(days=4)))
+    session = begin(
+        words, store, clock, Settings(length=2, categories=frozenset()),
+    )
+    ids = {session.current.id}
+    session.submit(session.current.kana)
+    ids.add(session.current.id)
+    assert ids == {2, 3}
+
+
+def test_due_by_calendar_day(words, store, clock):
+    clock.now = datetime(2026, 10, 5, 23, 59)
+    first = begin(words, store, clock, Settings(length=1))
+    first.submit(first.current.kana)
+    clock.now = datetime(2026, 10, 6, 0, 1)
+    second = begin(words, store, clock, Settings(length=1))
+    assert second.review_count == 1
+    assert second.current.id == 1
+
+
+def test_reviews_are_shuffled(words, store, clock):
+    today = clock().date()
+    for days, word_id in enumerate(range(1, 9)):
+        store.save_progress(learned(word_id, today - timedelta(days=days)))
+    settings = Settings(length=8, categories=frozenset())
+    firsts = {
+        begin(words, store, clock, settings, seed=seed).current.id
+        for seed in range(8)
+    }
+    assert len(firsts) > 1
+
+
+def test_words_sharing_a_prompt_wait_for_another_session(
+    words, store, clock,
+):
+    assert words.get(396).english == words.get(395).english
+    future = clock().date() + timedelta(days=30)
+    for word_id in range(201, 395):
+        store.save_progress(learned(word_id, future))
+    settings = Settings(categories=frozenset({2}), length=4)
+    assert asked_order(begin(words, store, clock, settings)) == [
+        395, 397, 398, 399,
+    ]
+
+    for word_id in (395, 397, 398, 399):
+        store.save_progress(learned(word_id, future))
+    assert begin(words, store, clock, settings).current.id == 396
+
+
+def test_due_reviews_sharing_a_prompt_wait_for_another_session(
+    words, store, clock,
+):
+    today = clock().date()
+    store.save_progress(learned(395, today))
+    store.save_progress(learned(396, today))
+    settings = Settings(categories=frozenset(), length=10)
+    assert asked_order(begin(words, store, clock, settings)) == [395]
+    assert asked_order(begin(words, store, clock, settings)) == [396]
+
+
+def test_a_repeated_entry_is_not_new_once_studied(words, store, clock):
+    first, second = [word.id for word in words if word.japanese == "何"]
+    future = clock().date() + timedelta(days=30)
+    for word in words.in_categories([1, 2]):
+        store.save_progress(learned(word.id, future))
+    for word_id in range(401, second):
+        store.save_progress(learned(word_id, future))
+    assert first < 401
+    session = begin(
+        words, store, clock, Settings(categories=frozenset({3}), length=1),
+    )
+    assert session.current.id == second + 1
+
+
+def test_srs_grades_every_word(words, store, clock):
+    session = begin(words, store, clock, Settings(length=3))
+    while (word := session.current) is not None:
+        assert session.submit(word.kana).graded
+    assert len(store.all_progress()) == 3
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        (Settings(categories=frozenset()), "Pick at least one group"),
+        (Settings(new_per_day=0), "new words have been started"),
+    ],
+)
+def test_nothing_to_study_is_explained(words, store, clock, settings, message):
+    with pytest.raises(NothingToStudy, match=message):
+        begin(words, store, clock, settings)
+
+
+def test_exhausted_category_is_explained(words, store, clock):
+    future = clock().date() + timedelta(days=30)
+    for word in words.in_categories([5]):
+        store.save_progress(learned(word.id, future))
+    with pytest.raises(NothingToStudy, match="every word"):
+        begin(words, store, clock, Settings(categories=frozenset({5})))
+
+
+def test_session_length_is_checked(words, store, clock):
+    with pytest.raises(SessionError, match="between"):
+        begin(words, store, clock, Settings(length=0))
+
+
+# ----------------------------------------------------------------------
+# Difficult words
+# ----------------------------------------------------------------------
+
+
+def test_difficult_mode_picks_low_accuracy_words(words, store, clock):
+    today = clock().date()
+    store.save_progress(learned(10, today, seen=5, correct=1, wrong=4))
+    resting = learned(
+        11, today + timedelta(days=3), seen=4, correct=2, wrong=2,
+    )
+    store.save_progress(resting)
+    store.save_progress(learned(12, today, seen=10, correct=9, wrong=1))
+    settings = Settings(mode=Mode.DIFFICULT, length=10)
+    session = begin(words, store, clock, settings)
+    assert session.total == 2
+    results = {}
+    while (word := session.current) is not None:
+        results[word.id] = session.submit(word.kana).graded
+    assert results == {10: True, 11: False}
+    practised = store.get_progress(11)
+    assert (practised.seen, practised.correct) == (5, 3)
+    assert replace(practised, seen=4, correct=2) == resting
+
+
+def test_difficult_mode_takes_the_weakest_first(words, store, clock):
+    future = clock().date() + timedelta(days=3)
+    for word_id, correct in ((20, 3), (21, 0), (22, 2), (23, 1)):
+        store.save_progress(
+            learned(
+                word_id, future, seen=5, correct=correct, wrong=5 - correct,
+            )
+        )
+    settings = Settings(mode=Mode.DIFFICULT, length=2)
+    session = begin(words, store, clock, settings)
+    assert set(asked_order(session)) == {21, 23}
+
+
+def test_practice_can_take_a_word_off_the_difficult_list(words, store, clock):
+    future = clock().date() + timedelta(days=5)
+    store.save_progress(learned(30, future, seen=4, correct=1, wrong=3))
+    settings = Settings(mode=Mode.DIFFICULT, length=10)
+    for _ in range(6):
+        answer_all(begin(words, store, clock, settings))
+    progress = store.get_progress(30)
+    assert not progress.is_difficult
+    assert progress.due == future
+    with pytest.raises(NothingToStudy):
+        begin(words, store, clock, settings)
+
+
+def test_no_difficult_words_yet(words, store, clock):
+    with pytest.raises(NothingToStudy, match="No difficult words"):
+        begin(words, store, clock, Settings(mode=Mode.DIFFICULT))
+
+
+# ----------------------------------------------------------------------
+# Settings and overview
+# ----------------------------------------------------------------------
+
+
+def test_settings_round_trip():
+    settings = Settings(
+        mode=Mode.RANGE,
+        length=30,
+        categories=frozenset({2, 4}),
+        range_start=11,
+        range_end=40,
+    )
+    assert Settings.from_dict(settings.to_dict()) == settings
+
+
+def test_bad_saved_settings_fall_back_to_defaults():
+    loaded = Settings.from_dict(
+        {
+            "mode": "mixed",
+            "length": "20",
+            "categories": [1, 9],
+            "range_start": True,
+            "range_end": 10**9,
+        }
+    )
+    assert loaded.mode is Mode.SRS
+    assert loaded.length == Settings().length
+    assert loaded.categories == Settings().categories
+    assert loaded.range_start == 1
+    assert loaded.range_end == 10**6
+    assert Settings.from_dict({}) == Settings()
+
+
+def test_overview_counts(words, store, clock):
+    today = clock().date()
+    assert build_overview(words, store, Settings(), today).studied == 0
+
+    store.save_progress(learned(1, today, interval=30))
+    store.save_progress(learned(2, today + timedelta(days=2)))
+    store.save_progress(
+        replace(
+            learned(201, today, seen=1, correct=0, wrong=1),
+            introduced=today,
+        )
+    )
+    overview = build_overview(words, store, Settings(), today)
+    assert overview.total == 1000
+    assert overview.studied == 3
+    assert overview.due == 2
+    assert overview.mastered == 1
+    assert overview.difficult == 1
+    assert overview.new_today == 9
+    assert overview.accuracy == 80
+    first, second = overview.categories[:2]
+    assert (first.label, first.total, first.new) == (
+        "Beginner (1-200)", 200, 198,
+    )
+    assert (second.number, second.new) == (2, 199)
+    assert [c.name for c in overview.categories][-1] == "Expert"
+
+
+def test_overview_counts_the_repeated_entry_once(words, store, clock):
+    today = clock().date()
+    for word in words:
+        if word.japanese == "何":
+            store.save_progress(learned(word.id, today))
+    assert build_overview(words, store, Settings(), today).due == 1
+
+
+def test_overview_ignores_unknown_ids(words, store):
+    store.save_progress(learned(5000, date(2026, 1, 1)))
+    assert build_overview(words, store, Settings(), date(2026, 10, 6)).due == 0

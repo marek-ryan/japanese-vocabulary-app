@@ -1,0 +1,551 @@
+import os
+import signal
+import subprocess
+import sys
+import types
+from datetime import date, datetime
+from pathlib import Path
+
+import pytest
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.colors import to_hex
+from matplotlib.figure import Figure
+from matplotlib.text import Text
+
+from seito import APP_ID, app
+from seito.app import (
+    AppContext,
+    UiUnavailable,
+    app_id_for,
+    choose_ui,
+    main,
+    seed_demo,
+)
+from seito.chart import build_progress_figure
+from seito.paths import DB_NAME, SOUNDS_DIR, platform_data_dir
+from seito.session import Settings
+from seito.sounds import Sounds
+from seito.store import Mode, SessionRecord, Store, StoreError
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def run_python(code: str, cwd: Path | str = REPO, **env: str):
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=cwd,
+        env={**os.environ, "PYTHONPATH": str(REPO), **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+@pytest.fixture
+def fake_ui(monkeypatch):
+    """Replace both UI modules with one whose run() calls a test hook."""
+    calls = []
+    module = types.ModuleType("fake_ui")
+
+    def run(ctx):
+        calls.append(ctx)
+        return module.hook(ctx) if hasattr(module, "hook") else 0
+
+    module.run = run
+    monkeypatch.setitem(sys.modules, "seito.ui_gtk", module)
+    monkeypatch.setitem(sys.modules, "seito.ui_qt", module)
+    monkeypatch.setattr(app, "qt_available", lambda: True)
+    monkeypatch.setattr(app, "gtk_available", lambda: True)
+    module.calls = calls
+    return module
+
+
+# ----------------------------------------------------------------------
+# Picking a toolkit
+# ----------------------------------------------------------------------
+
+
+def test_linux_prefers_gtk(monkeypatch):
+    monkeypatch.setattr(app, "gtk_available", lambda: True)
+    monkeypatch.setattr(app, "qt_available", lambda: True)
+    assert choose_ui(None, "linux") == "gtk"
+    assert choose_ui("qt", "linux") == "qt"
+
+
+def test_linux_falls_back_to_qt(monkeypatch):
+    monkeypatch.setattr(app, "gtk_available", lambda: False)
+    monkeypatch.setattr(app, "qt_available", lambda: True)
+    assert choose_ui(None, "linux") == "qt"
+    with pytest.raises(UiUnavailable, match="--ui qt"):
+        choose_ui("gtk", "linux")
+
+
+def test_windows_uses_qt(monkeypatch):
+    monkeypatch.setattr(app, "gtk_available", lambda: True)
+    monkeypatch.setattr(app, "qt_available", lambda: True)
+    assert choose_ui(None, "win32") == "qt"
+    monkeypatch.setattr(app, "qt_available", lambda: False)
+    with pytest.raises(UiUnavailable, match="PySide6"):
+        choose_ui(None, "win32")
+
+
+def test_nothing_available(monkeypatch):
+    monkeypatch.setattr(app, "gtk_available", lambda: False)
+    monkeypatch.setattr(app, "qt_available", lambda: False)
+    with pytest.raises(UiUnavailable, match="Neither"):
+        choose_ui(None, "linux")
+
+
+@pytest.mark.parametrize("error", [ImportError, ValueError])
+def test_gtk_check_catches_missing_typelibs(monkeypatch, error):
+    fake_gi = types.ModuleType("gi")
+
+    def require_version(namespace, version):
+        raise error(f"Namespace {namespace} not available")
+
+    fake_gi.require_version = require_version
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    assert app.gtk_available() is False
+
+
+def test_missing_pyside_is_reported(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PySide6", None)
+    assert app.qt_available() is False
+
+
+# ----------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--dry-run"],
+        ["--demo", "--data-dir", "x"],
+        ["--demo", "--import-from", "x"],
+        ["--ui", "tk"],
+        ["--data-dir", ""],
+        ["--data-dir", " "],
+        ["--import-from", ""],
+    ],
+)
+def test_bad_flag_combinations(argv, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(argv)
+    assert exit_info.value.code == 2
+
+
+def test_requested_toolkit_missing(monkeypatch, capsys):
+    monkeypatch.setattr(app, "qt_available", lambda: False)
+    assert main(["--ui", "qt"]) == 1
+    assert "PySide6" in capsys.readouterr().err
+
+
+def test_ui_gets_a_working_context(fake_ui, tmp_path):
+    target = tmp_path / "progress"
+
+    def hook(ctx: AppContext) -> int:
+        assert ctx.data_dir == target
+        assert not ctx.demo
+        assert ctx.title == "Seito"
+        assert ctx.app_id == app_id_for(target)
+        assert ctx.argv and "--data-dir" not in ctx.argv
+        assert ctx.settings == Settings()
+        assert ctx.overview().due == 0
+        session = ctx.start_session(
+            Settings(mode=Mode.RANGE, range_start=1, range_end=5),
+        )
+        result = ctx.submit_answer(session, session.current.kana)
+        assert result.correct
+        assert ctx.submit_answer(session, " ") is None
+        assert isinstance(ctx.build_chart(dark=True), Figure)
+        return 3
+
+    fake_ui.hook = hook
+    assert main(["--ui", "qt", "--data-dir", str(target)]) == 3
+
+    with Store(target) as store:
+        rows = store.sessions()
+        assert len(rows) == 1
+        assert rows[0].answers == 1
+        assert Settings.from_dict(store.load_settings()).range_end == 5
+
+
+def test_each_data_folder_gets_its_own_app_id(tmp_path):
+    first = app_id_for(tmp_path / "first")
+    assert first == app_id_for(tmp_path / "first" / ".." / "first")
+    assert first != app_id_for(tmp_path / "second")
+    assert first.startswith(f"{APP_ID}.")
+    assert app_id_for(platform_data_dir()) == APP_ID
+    assert app_id_for(tmp_path, demo=True) == f"{APP_ID}.Demo"
+    for app_id in (first, app_id_for(tmp_path / "second")):
+        last = app_id.rsplit(".", 1)[1]
+        assert last[0].isalpha() and last.replace("_", "").isalnum()
+
+
+def test_unreadable_data_folder_still_opens_the_window(
+    fake_ui, tmp_path, capsys,
+):
+    target = tmp_path / "damaged"
+    target.mkdir()
+    (target / DB_NAME).write_bytes(b"not a database" * 300)
+
+    def hook(ctx: AppContext) -> int:
+        assert ctx.settings == Settings()
+        with pytest.raises(StoreError):
+            ctx.overview()
+        return 0
+
+    fake_ui.hook = hook
+    assert main(["--ui", "qt", "--data-dir", str(target)]) == 0
+    assert len(fake_ui.calls) == 1
+    assert str(target) in capsys.readouterr().err
+
+
+def test_ctrl_c_ends_with_130(fake_ui, tmp_path):
+    def hook(ctx: AppContext) -> int:
+        session = ctx.start_session(Settings(length=3))
+        ctx.submit_answer(session, session.current.kana)
+        raise KeyboardInterrupt
+
+    fake_ui.hook = hook
+    target = tmp_path / "progress"
+    assert main(["--ui", "qt", "--data-dir", str(target)]) == 130
+    with Store(target) as store:
+        assert [r.answers for r in store.sessions()] == [1]
+
+
+def test_close_releases_everything_when_saving_fails(ctx, monkeypatch, caplog):
+    session = ctx.start_session(Settings(length=3))
+    ctx.submit_answer(session, session.current.kana)
+
+    def broken(record):
+        raise StoreError("disk full")
+
+    monkeypatch.setattr(ctx.store, "add_session", broken)
+    released = []
+    monkeypatch.setattr(ctx.sounds, "close", lambda: released.append(True))
+    ctx.close()
+    assert released == [True]
+    assert ctx.store._conn is None
+    assert ctx.active_session is None
+    assert "disk full" in caplog.text
+
+
+def test_opening_and_closing_writes_nothing(fake_ui, tmp_path):
+    target = tmp_path / "untouched"
+    assert main(["--ui", "gtk", "--data-dir", str(target)]) == 0
+    assert len(fake_ui.calls) == 1
+    assert not target.exists()
+
+
+def test_default_data_dir_comes_from_environment(fake_ui, isolated_env):
+    assert main(["--ui", "qt"]) == 0
+    assert fake_ui.calls[0].data_dir == isolated_env / "seito-data"
+
+
+def test_demo_uses_a_temporary_folder(fake_ui, isolated_env):
+    seen = {}
+
+    def hook(ctx: AppContext) -> int:
+        seen["dir"] = ctx.data_dir
+        assert ctx.demo
+        assert ctx.title == "Seito (demo)"
+        assert ctx.app_id.endswith(".Demo")
+        assert ctx.data_dir.is_relative_to(isolated_env / "tmp")
+        assert len(ctx.history()) > 10
+        overview = ctx.overview()
+        assert overview.studied > 20
+        assert overview.due > 0
+        return 0
+
+    fake_ui.hook = hook
+    assert main(["--demo", "--ui", "qt"]) == 0
+    assert not seen["dir"].exists()
+    assert not (isolated_env / "seito-data").exists()
+
+
+def test_demo_history_looks_real(store, words):
+    seed_demo(store, words, today=date(2026, 10, 6))
+    sessions = store.sessions()
+    modes = {record.mode for record in sessions}
+    assert modes == {Mode.SRS, Mode.RANGE, Mode.DIFFICULT}
+    assert all(r.finished.date() < date(2026, 10, 6) for r in sessions)
+    percents = [record.percent for record in sessions]
+    assert min(percents) < 100 and max(percents) >= 50
+    assert any(record.answers != record.words for record in sessions)
+    progress = store.all_progress()
+    assert len(progress) >= 50
+    assert any(item.interval >= 6 for item in progress.values())
+
+
+def test_closing_mid_session_saves_it(fake_ui, tmp_path):
+    target = tmp_path / "progress"
+
+    def hook(ctx: AppContext) -> int:
+        session = ctx.start_session(Settings(length=5))
+        ctx.submit_answer(session, "x")
+        return 0
+
+    fake_ui.hook = hook
+    main(["--ui", "qt", "--data-dir", str(target)])
+    with Store(target) as store:
+        assert [(r.answers, r.mistakes) for r in store.sessions()] == [(1, 1)]
+
+
+def test_main_py_runs_from_another_folder():
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    result = subprocess.run(
+        [sys.executable, str(REPO / "main.py"), "--version"],
+        cwd="/",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("seito 2.")
+    assert "Traceback" not in result.stderr
+
+
+def test_package_runs_with_dash_m():
+    result = subprocess.run(
+        [sys.executable, "-m", "seito", "--help"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0
+    assert "--import-from" in result.stdout
+
+
+def test_core_never_imports_pyplot_or_a_toolkit():
+    result = run_python(
+        "import sys, seito.app\n"
+        "loaded = [m for m in ('matplotlib.pyplot', 'gi', 'PySide6', "
+        "'pygame') if m in sys.modules]\n"
+        "print(loaded)"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
+# ----------------------------------------------------------------------
+# Chart
+# ----------------------------------------------------------------------
+
+
+def record(day: int, answers: int, mistakes: int, mode=Mode.SRS):
+    return SessionRecord(
+        finished=datetime(2026, 9, day, 20, 0),
+        mode=mode,
+        words=answers - mistakes,
+        answers=answers,
+        mistakes=mistakes,
+    )
+
+
+def render(figure: Figure) -> None:
+    FigureCanvasAgg(figure).draw()
+
+
+def test_chart_with_no_sessions():
+    figure = build_progress_figure([])
+    render(figure)
+    texts = [text.get_text() for text in figure.axes[0].texts]
+    assert texts == ["No sessions yet"]
+
+
+def test_chart_with_one_session_keeps_a_short_axis():
+    figure = build_progress_figure([record(10, 10, 0)])
+    render(figure)
+    axes = figure.axes[0]
+    low, high = axes.get_xlim()
+    assert 1 < high - low < 10
+    assert axes.get_ylim() == (-5, 105)
+
+
+def test_chart_with_many_sessions_and_a_zero():
+    records = [record(day, 20, day % 7 * 3) for day in range(1, 29)]
+    records.append(record(29, 20, 20, Mode.RANGE))
+    records.append(record(30, 0, 0))
+    figure = build_progress_figure(records)
+    render(figure)
+    axes = figure.axes[0]
+    assert axes.get_ylim() == (-5, 105)
+    assert len(figure.legends) == 1
+    lowest = min(min(line.get_ydata()) for line in axes.get_lines())
+    assert lowest == 0
+
+
+def tick_labels(figure: Figure) -> list[str]:
+    render(figure)
+    axis = figure.axes[0].xaxis
+    return [label.get_text() for label in axis.get_ticklabels()]
+
+
+def test_chart_dates_name_their_month():
+    records = [
+        record(day, 20, 2) for day in range(9, 31, 3)
+    ] + [
+        SessionRecord(
+            finished=datetime(2026, 10, day, 21, 0), mode=Mode.SRS,
+            words=20, answers=22, mistakes=2,
+        )
+        for day in (2, 5)
+    ]
+    labels = [label for label in tick_labels(build_progress_figure(records))
+              if label]
+    assert labels
+    assert all(label[:3] in ("Sep", "Oct") for label in labels)
+
+
+def test_late_session_sits_on_its_own_day():
+    late = SessionRecord(
+        finished=datetime(2026, 10, 6, 23, 44), mode=Mode.SRS,
+        words=10, answers=10, mistakes=0,
+    )
+    figure = build_progress_figure([late])
+    render(figure)
+    line = figure.axes[0].get_lines()[0]
+    assert line.get_xdata()[0] == datetime(2026, 10, 6)
+    assert "Oct 06" in tick_labels(figure)
+
+
+def test_narrow_chart_has_fewer_ticks():
+    records = [record(day, 20, 2) for day in range(1, 29)]
+    wide = build_progress_figure(records)
+    narrow = build_progress_figure(records)
+    narrow.set_size_inches(3.4, 2.6)
+    assert 2 <= len(tick_labels(narrow)) < len(tick_labels(wide))
+
+
+def test_chart_follows_the_theme():
+    light = build_progress_figure([record(1, 10, 1)])
+    dark = build_progress_figure([record(1, 10, 1)], dark=True)
+    assert to_hex(light.get_facecolor()) != to_hex(dark.get_facecolor())
+    custom = build_progress_figure([], background="#242424")
+    assert to_hex(custom.get_facecolor()) == "#242424"
+    render(dark)
+
+
+def chart_title(figure: Figure) -> Text:
+    return next(
+        text for text in figure.findobj(Text)
+        if text.get_text() == "Success per session"
+    )
+
+
+def test_chart_uses_the_interface_font_when_matplotlib_has_it(caplog):
+    records = [record(1, 10, 1), record(2, 10, 0, mode=Mode.RANGE)]
+    figure = build_progress_figure(records, font="DejaVu Serif")
+    render(figure)
+    axes = figure.axes[0]
+    texts = [
+        chart_title(figure), *axes.get_xticklabels(),
+        *axes.get_yticklabels(), *figure.legends[0].get_texts(),
+    ]
+    assert {text.get_fontfamily()[0] for text in texts} == {"DejaVu Serif"}
+
+    # A font matplotlib can't find leaves its default, and logs nothing.
+    with caplog.at_level("WARNING", logger="matplotlib"):
+        plain = build_progress_figure(records, font="No Such Font Family")
+        render(plain)
+    assert chart_title(plain).get_fontfamily() != ["No Such Font Family"]
+    assert not caplog.records
+
+
+# ----------------------------------------------------------------------
+# Sound
+# ----------------------------------------------------------------------
+
+
+def test_sound_files_are_in_the_package():
+    names = {path.name for path in SOUNDS_DIR.iterdir()}
+    assert {"correct.mp3", "incorrect.mp3"} <= names
+
+
+def test_sounds_play_on_the_dummy_driver():
+    sounds = Sounds()
+    try:
+        assert sounds.available
+        sounds.play_correct()
+        sounds.play_incorrect()
+        sounds.stop()
+    finally:
+        sounds.close()
+
+
+def test_missing_audio_device_is_not_fatal():
+    result = run_python(
+        "from seito.sounds import Sounds\n"
+        "s = Sounds()\n"
+        "s.play_correct(); s.play_incorrect(); s.close()\n"
+        "print(s.available)",
+        SDL_AUDIODRIVER="nosuchdriver",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+    assert "Sound is off" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_audio_leaves_sigterm_alone():
+    # SDL would otherwise catch SIGTERM and the process would keep going.
+    result = run_python(
+        "import os, signal, time\n"
+        "from seito.sounds import Sounds\n"
+        "sounds = Sounds()\n"
+        "print(sounds.available, flush=True)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n"
+        "time.sleep(5)\n"
+        "print('still running')",
+    )
+    assert result.returncode == -signal.SIGTERM, result.stderr
+    assert result.stdout.split() == ["True"]
+
+
+def test_missing_sound_files_are_not_fatal(tmp_path):
+    sounds = Sounds(directory=tmp_path)
+    try:
+        assert not sounds.available
+        sounds.play_correct()
+    finally:
+        sounds.close()
+
+
+def test_sound_can_be_switched_off():
+    sounds = Sounds(enabled=False)
+    sounds.play_correct()
+    sounds.close()
+    assert not sounds.available
+
+
+def test_starting_again_saves_the_running_session(fake_ui, tmp_path):
+    target = tmp_path / "progress"
+
+    def hook(ctx: AppContext) -> int:
+        first = ctx.start_session(Settings(length=5))
+        ctx.submit_answer(first, first.current.kana)
+        second = ctx.start_session(
+            Settings(mode=Mode.RANGE, range_start=1, range_end=3),
+        )
+        assert first.is_finished and not first.summary.completed
+        assert not second.is_finished
+        return 0
+
+    fake_ui.hook = hook
+    main(["--ui", "qt", "--data-dir", str(target)])
+    with Store(target) as store:
+        assert [r.mode for r in store.sessions()] == [Mode.SRS]
+
+
+def test_shared_fixtures(ctx, demo_ctx):
+    assert demo_ctx is ctx
+    assert ctx.demo
+    assert ctx.history()
+    assert ctx.overview().due > 0
+    session = ctx.start_session(Settings())
+    assert session.review_count > 0

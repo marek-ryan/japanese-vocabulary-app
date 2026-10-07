@@ -1,0 +1,470 @@
+"""Command line entry point. Picks a UI and hands it an AppContext.
+
+Each UI module (seito.ui_gtk, seito.ui_qt) exposes `run(ctx) -> int`,
+where `ctx` is the AppContext below and the return value is the exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import logging
+import random
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+
+from matplotlib.figure import Figure
+
+from seito import APP_ID, APP_NAME, __version__
+from seito.chart import build_progress_figure
+from seito.legacy import LegacyImportError, import_legacy
+from seito.paths import platform_data_dir, resolve_data_dir
+from seito.session import (
+    AnswerResult,
+    Clock,
+    Overview,
+    Session,
+    SessionError,
+    Settings,
+    build_overview,
+    parse_range,
+    start_session,
+)
+from seito.sounds import Sounds
+from seito.store import Mode, SessionRecord, Store, StoreError
+from seito.words import Word, WordList
+
+UI_CHOICES = ("gtk", "qt")
+# What a shell reports for a process ended by Ctrl+C.
+INTERRUPTED = 130
+
+log = logging.getLogger(__name__)
+
+
+class UiUnavailable(Exception):
+    """The requested toolkit, or any toolkit at all, can't be loaded."""
+
+
+# ----------------------------------------------------------------------
+# What a UI gets
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class AppContext:
+    """Everything a UI needs, and the only way it touches the core."""
+
+    words: WordList
+    store: Store
+    sounds: Sounds
+    settings: Settings
+    data_dir: Path
+    demo: bool = False
+    clock: Clock = datetime.now
+    argv: list[str] = field(default_factory=lambda: [APP_NAME.lower()])
+    app_id: str = APP_ID
+    active_session: Session | None = None
+
+    @property
+    def title(self) -> str:
+        return f"{APP_NAME} (demo)" if self.demo else APP_NAME
+
+    def today(self) -> date:
+        return self.clock().date()
+
+    def overview(self, settings: Settings | None = None) -> Overview:
+        """Counts for the start screen, using the given or saved settings."""
+        return build_overview(
+            self.words, self.store, settings or self.settings, self.today(),
+        )
+
+    def parse_range(self, start_text: str, end_text: str) -> tuple[int, int]:
+        """Read the From and To fields. Raises InvalidRange."""
+        return parse_range(start_text, end_text, self.words)
+
+    def start_session(self, settings: Settings) -> Session:
+        """Start a session and remember the settings for next time.
+
+        A session still running is stopped and saved first. Raises
+        SessionError (InvalidRange, NothingToStudy) with a message meant for
+        an error dialog, or StoreError if the data folder can't be written.
+        """
+        session = start_session(
+            self.words, self.store, settings, clock=self.clock,
+        )
+        self._stop_running()
+        self.settings = settings
+        self.store.save_settings(settings.to_dict())
+        self.active_session = session
+        return session
+
+    def submit_answer(
+        self, session: Session, text: str,
+    ) -> AnswerResult | None:
+        """Submit an answer and play the matching sound.
+
+        Returns None for blank input. Raises StoreError if progress can't
+        be saved.
+        """
+        result = session.submit(text)
+        if result is not None:
+            if result.correct:
+                self.sounds.play_correct()
+            else:
+                self.sounds.play_incorrect()
+        return result
+
+    def history(self) -> list[SessionRecord]:
+        """Finished sessions, oldest first."""
+        return self.store.sessions()
+
+    def build_chart(
+        self,
+        *,
+        dark: bool = False,
+        background: str | None = None,
+        font: str | None = None,
+    ) -> Figure:
+        """The progress chart, in the window's theme and font family."""
+        return build_progress_figure(
+            self.history(), dark=dark, background=background, font=font,
+        )
+
+    def _stop_running(self) -> None:
+        session = self.active_session
+        if session is not None and not session.is_finished:
+            session.stop()
+
+    def close(self) -> None:
+        """Save a half-finished session, then release the store and audio.
+
+        The store and the audio device are released even when the session
+        can't be saved; that failure is logged, as there is no window left
+        to show it in.
+        """
+        try:
+            self._stop_running()
+        except StoreError as error:
+            log.warning("The running session was not saved: %s", error)
+        finally:
+            self.active_session = None
+            try:
+                self.store.close()
+            finally:
+                self.sounds.close()
+
+
+# ----------------------------------------------------------------------
+# Choosing a toolkit
+# ----------------------------------------------------------------------
+
+
+def gtk_available() -> bool:
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gtk  # noqa: F401
+    except (ImportError, ValueError):
+        return False
+    return True
+
+
+def qt_available() -> bool:
+    try:
+        from PySide6 import QtWidgets  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def choose_ui(requested: str | None, platform: str = sys.platform) -> str:
+    """Return "gtk" or "qt".
+
+    Linux prefers GTK 4 with libadwaita and falls back to Qt. Everything
+    else uses Qt.
+    """
+    if requested == "gtk":
+        if not gtk_available():
+            raise UiUnavailable(
+                "GTK 4 and libadwaita are not available. Install them, "
+                "or run with --ui qt."
+            )
+        return "gtk"
+    if requested == "qt":
+        if not qt_available():
+            raise UiUnavailable(
+                "PySide6 is not installed. Install it with "
+                "pip install PySide6-Essentials"
+            )
+        return "qt"
+    if platform.startswith("linux") and gtk_available():
+        return "gtk"
+    if qt_available():
+        return "qt"
+    if platform.startswith("linux"):
+        raise UiUnavailable(
+            "Neither GTK 4 with libadwaita nor PySide6 is available. "
+            "See the README for the packages to install."
+        )
+    raise UiUnavailable(
+        "PySide6 is not installed. Install it with "
+        "pip install PySide6-Essentials"
+    )
+
+
+# ----------------------------------------------------------------------
+# Demo data
+# ----------------------------------------------------------------------
+
+
+class _DemoClock:
+    """A clock that ticks a few seconds per call, for simulated sessions."""
+
+    def __init__(self, start: datetime, rng: random.Random) -> None:
+        self.now = start
+        self._rng = rng
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=self._rng.randint(3, 12))
+        return self.now
+
+
+def _demo_answer(
+    session: Session, word: Word, retry: bool, rng: random.Random,
+) -> None:
+    """Answer the way a learner a few weeks in might."""
+    progress = session.store.get_progress(word.id)
+    if retry:
+        chance = 0.85
+    elif progress is None:
+        chance = 0.45 if word.category == 1 else 0.3
+    else:
+        chance = min(0.97, 0.7 + 0.08 * progress.reps)
+    if rng.random() < chance:
+        session.submit(word.kana if rng.random() < 0.7 else word.japanese)
+        return
+    neighbours = session.words.in_categories([word.category])
+    for _ in range(5):
+        guess = rng.choice(neighbours).kana
+        if session.words.match(word, guess) is None:
+            session.submit(guess)
+            return
+    session.submit("?")
+
+
+def seed_demo(
+    store: Store,
+    words: WordList,
+    *,
+    today: date,
+    days: int = 28,
+    seed: int = 2026,
+) -> None:
+    """Fill an empty store with a few weeks of believable study history."""
+    rng = random.Random(seed)
+    daily = Settings(categories=frozenset({1}), length=20)
+    drills = {
+        days - 3: Settings(mode=Mode.RANGE, range_start=1, range_end=10),
+        days - 10: Settings(mode=Mode.RANGE, range_start=11, range_end=30),
+        16: Settings(mode=Mode.DIFFICULT, length=10),
+        5: Settings(mode=Mode.RANGE, range_start=31, range_end=50),
+    }
+    stopped_early_on = 9
+    for back in range(days, 0, -1):
+        if back not in drills and rng.random() < 0.25:
+            continue
+        start = datetime.combine(today - timedelta(days=back), time(19, 0))
+        clock = _DemoClock(start + timedelta(minutes=rng.randint(0, 150)), rng)
+        plans = [daily, drills[back]] if back in drills else [daily]
+        for plan in plans:
+            try:
+                session = start_session(
+                    words, store, plan, clock=clock, rng=rng,
+                )
+            except SessionError:
+                continue
+            asked: set[int] = set()
+            while (word := session.current) is not None:
+                if back == stopped_early_on and session.answers >= 6:
+                    session.stop()
+                    break
+                _demo_answer(session, word, word.id in asked, rng)
+                asked.add(word.id)
+            clock.now += timedelta(minutes=rng.randint(5, 40))
+
+
+# ----------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------
+
+
+def app_id_for(data_dir: Path, *, demo: bool = False) -> str:
+    """The application id for a data folder.
+
+    GTK passes a second launch with the same id to the window already open.
+    Each data folder gets its own id, so a launch on another folder opens a
+    window of its own instead of joining one that saves somewhere else.
+    """
+    if demo:
+        return f"{APP_ID}.Demo"
+    folder = Path(data_dir).resolve()
+    if folder == platform_data_dir().resolve():
+        return APP_ID
+    digest = hashlib.sha256(str(folder).encode()).hexdigest()[:12]
+    return f"{APP_ID}.Folder_{digest}"
+
+
+def _folder(text: str) -> str:
+    """argparse type for folder arguments: an empty value is an error."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError("needs a folder, not an empty value")
+    return text
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="seito",
+        description="Learn the 1,000 most common Japanese words.",
+    )
+    parser.add_argument(
+        "--ui", choices=UI_CHOICES,
+        help="toolkit to use (default: GTK on Linux when available, else Qt)",
+    )
+    parser.add_argument(
+        "--data-dir", metavar="DIR", type=_folder,
+        help="where progress is kept (default: the platform data folder)",
+    )
+    parser.add_argument(
+        "--demo", action="store_true",
+        help="run with generated progress in a temporary folder",
+    )
+    parser.add_argument(
+        "--import-from", metavar="DIR", type=_folder,
+        help="copy progress from the old app's data folder, then exit",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="with --import-from: report what would be imported",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def _escape_unprintable_output() -> None:
+    """Print what the console can't encode as escapes instead of failing.
+
+    The report names Japanese words and is printed after the import has
+    been saved. On Windows a redirected stdout is often cp1252, which has
+    no kana, and a failed print there would hide a finished import.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+
+
+def run_import(
+    source: str, data_dir: Path, words: WordList, *, dry_run: bool,
+) -> int:
+    _escape_unprintable_output()
+    store = Store(data_dir)
+    try:
+        report = import_legacy(Path(source), store, words, dry_run=dry_run)
+    except (LegacyImportError, StoreError, OSError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    print(f"Data folder: {data_dir}")
+    print("\n".join(report.lines(date.today())))
+    return 0
+
+
+def run_ui(
+    ui_name: str,
+    words: WordList,
+    data_dir: Path,
+    *,
+    demo: bool = False,
+    clock: Clock = datetime.now,
+) -> int:
+    """Open the store, build the context and hand it to the chosen UI.
+
+    A data folder that can't be read still gets a window, which shows the
+    problem in a dialog: started without a terminal, as with pythonw on
+    Windows, a message on stderr would never be seen.
+    """
+    store = Store(data_dir)
+    settings = Settings()
+    try:
+        if demo:
+            seed_demo(store, words, today=clock().date())
+        settings = Settings.from_dict(store.load_settings())
+    except StoreError as error:
+        print(error, file=sys.stderr)
+
+    ctx = AppContext(
+        words=words,
+        store=store,
+        sounds=Sounds(),
+        settings=settings,
+        data_dir=data_dir,
+        demo=demo,
+        clock=clock,
+        argv=sys.argv[:1] or [APP_NAME.lower()],
+        app_id=app_id_for(data_dir, demo=demo),
+    )
+    ui: Callable[[AppContext], int] = importlib.import_module(
+        f"seito.ui_{ui_name}",
+    ).run
+    try:
+        return ui(ctx)
+    finally:
+        ctx.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.dry_run and not args.import_from:
+        parser.error("--dry-run only works together with --import-from")
+    if args.demo and (args.data_dir or args.import_from):
+        parser.error(
+            "--demo can't be combined with --data-dir or --import-from"
+        )
+
+    words = WordList.load()
+    if args.import_from:
+        return run_import(
+            args.import_from,
+            resolve_data_dir(args.data_dir),
+            words,
+            dry_run=args.dry_run,
+        )
+
+    try:
+        ui_name = choose_ui(args.ui)
+    except UiUnavailable as error:
+        print(error, file=sys.stderr)
+        return 1
+
+    # PyGObject quits the main loop on Ctrl+C and then raises
+    # KeyboardInterrupt; by then run_ui has saved and closed everything.
+    try:
+        if not args.demo:
+            return run_ui(ui_name, words, resolve_data_dir(args.data_dir))
+        with tempfile.TemporaryDirectory(
+            prefix="seito-demo-", ignore_cleanup_errors=True,
+        ) as demo_dir:
+            return run_ui(ui_name, words, Path(demo_dir), demo=True)
+    except KeyboardInterrupt:
+        return INTERRUPTED
