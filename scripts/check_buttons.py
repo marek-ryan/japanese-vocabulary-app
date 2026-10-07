@@ -1812,9 +1812,7 @@ class Worker:
             f"{rows} row(s) in Progress after the relaunch",
         )
         self.close_progress("button")
-        self.close_window(
-            "ctrl+q" if self.ui.name == "gtk" else "window manager close",
-        )
+        self.close_window("ctrl+q")
 
     def from_root(self) -> None:
         """Launch from / so nothing can lean on the current folder."""
