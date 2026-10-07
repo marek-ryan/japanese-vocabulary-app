@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QColor,
     QFontDatabase,
     QInputMethodEvent,
+    QKeySequence,
     QPalette,
     QTextLayout,
     QWheelEvent,
@@ -298,6 +299,23 @@ def test_counts_are_read_again_on_a_new_day(qapp, window, ctx, clock):
     assert due.text() == "1"
 
 
+def test_counts_are_read_again_at_midnight(window, ctx, clock):
+    # The window can stay active from evening to morning.
+    timer = window._midnight
+    assert timer.isActive() and timer.isSingleShot()
+    # 09:00 now, so midnight is 15 hours off, plus a second to be sure.
+    assert timer.interval() == (15 * 3600 + 1) * 1000
+    tomorrow = clock().date() + timedelta(days=1)
+    ctx.store.save_progress(
+        Progress(word_id=1, interval=1, reps=1, due=tomorrow, seen=1),
+    )
+    clock.advance(hours=15)
+    window._day_ended()
+    assert window.start_page.stats["due"].value_label.text() == "1"
+    assert timer.isActive()
+    assert timer.interval() == (24 * 3600 + 1) * 1000
+
+
 def test_mode_radios_toggle_from_their_text(window):
     page = window.start_page
     assert page.mode is Mode.SRS
@@ -401,6 +419,48 @@ def test_escape_closes_an_error(window):
     box = window.message
     press(box, Qt.Key.Key_Escape)
     assert window.message is None
+
+
+def shortcut(widget: QWidget, keys: str) -> None:
+    """Press a key combination in `widget`'s window, made active first."""
+    widget.activateWindow()
+    QApplication.processEvents()
+    assert widget.isActiveWindow()
+    sequence = QKeySequence(keys)[0]
+    QTest.keyClick(widget, sequence.key(), sequence.keyboardModifiers())
+    QApplication.processEvents()
+
+
+def test_ctrl_w_closes_a_message_and_progress(qapp, window):
+    page = window.start_page
+    click_text(page.category_boxes[1])
+    click(page.start_button)
+    shortcut(window.message, "Ctrl+W")
+    assert window.message is None
+    assert window.isVisible()
+
+    click(page.progress_button)
+    shortcut(window.progress_dialog, "Ctrl+W")
+    assert window.progress_dialog is None
+    assert window.isVisible()
+
+    shortcut(window, "Ctrl+W")
+    assert not window.isVisible()
+
+
+@pytest.mark.parametrize("opened", ["progress", "message"])
+def test_ctrl_q_closes_everything(qapp, window, opened):
+    page = window.start_page
+    if opened == "progress":
+        click(page.progress_button)
+        target = window.progress_dialog
+    else:
+        click_text(page.category_boxes[1])
+        click(page.start_button)
+        target = window.message
+    shortcut(target, "Ctrl+Q")
+    assert not window.isVisible()
+    assert window.progress_dialog is None and window.message is None
 
 
 def test_no_categories_and_nothing_due(window):
@@ -543,6 +603,34 @@ def test_shared_prompt_accepts_the_other_word(window, words):
     assert page.also_label.isVisibleTo(page)
     assert page.feedback_captions["also"].isVisibleTo(page)
     assert page.also_label.text() == asked.display
+
+
+def test_known_word_for_a_shared_prompt_hides_the_asked_one(window, ctx):
+    # 誰 is studied, so だれ for どなた is right but どなた comes back, and
+    # its answer is not given away.
+    ctx.store.save_progress(Progress(word_id=89, seen=1, correct=1))
+    start_range(window, 721, 721)
+    answer(window, "だれ")
+    page = window.study_page
+    assert page.verdict_label.text() == (
+        "Right, that is 誰. Another word fits too and comes back."
+    )
+    for widget in (page.verdict_label, page.feedback_card):
+        assert widget.property("state") == "again"
+    for key in ("expected", "also"):
+        assert not page.feedback_values[key].isVisibleTo(page)
+        assert not page.feedback_captions[key].isVisibleTo(page)
+    assert "どなた" not in page.expected_label.text()
+    assert page.previous_label.text() == "who"
+    assert page.answer_label.text() == "だれ"
+    assert window.stack.currentWidget() is page
+    assert page.prompt_label.text() == "who"
+    assert page.session.current.id == 721
+
+    answer(window, "ちがう")
+    assert page.verdict_label.text() == "Wrong"
+    assert page.expected_label.isVisibleTo(page)
+    assert page.expected_label.text() == "どなた"
 
 
 def test_stop_saves_and_shows_results(window, ctx):

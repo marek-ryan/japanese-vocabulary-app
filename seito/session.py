@@ -8,8 +8,9 @@ the first answer to each of its other words towards that word's accuracy,
 so practice there can take a word off the difficult list.
 
 When two words share an English prompt, either one is right. Once the
-other word has been studied, typing it moves nothing and the asked word
-comes back, so each word is learned by typing it.
+other word has been studied, in an earlier session or this one, typing it
+moves nothing and the asked word comes back, so each word is learned by
+typing it.
 """
 
 from __future__ import annotations
@@ -130,7 +131,6 @@ class CategoryInfo:
     name: str
     first: int
     last: int
-    total: int
     new: int
 
     @property
@@ -142,7 +142,6 @@ class CategoryInfo:
 class Overview:
     """Counts for the start screen and the progress dialog."""
 
-    total: int
     studied: int
     due: int
     new_today: int
@@ -173,14 +172,12 @@ def build_overview(
                 name=CATEGORY_NAMES.get(number, f"Group {number}"),
                 first=members[0].id,
                 last=members[-1].id,
-                total=len(members),
                 new=sum(1 for word in members if _entry(word) not in studied),
             )
         )
     due = _known_words(words, (item for item in known if item.is_due(today)))
     # The two 何 are one word, so they are counted once.
     return Overview(
-        total=len(words),
         studied=len(studied),
         due=len(_unique(due)),
         new_today=max(
@@ -236,6 +233,8 @@ class AnswerResult:
     `matched` is the word the answer spelled. It differs from `word` when
     another word shares the English prompt. `borrowed` means that word is
     already known, so the answer changed nothing and `word` comes back.
+    Its answer must not be shown then, as the next try is graded as the
+    first.
     """
 
     word: Word
@@ -307,6 +306,7 @@ class Session:
         self._asked: set[int] = set()
         self._attempted: set[int] = set()
         self._credited: set[int] = set()
+        self._recorded: set[int] = set()
         self._answers = 0
         self._mistakes = 0
         self._done = 0
@@ -360,13 +360,17 @@ class Session:
         correct = matched is not None
         first_attempt = word.id not in self._attempted
         # おんな typed for 妻 shows that 女 is known, not 妻, once 女 has been
-        # studied or typed earlier in this session. It is right, but 妻 comes
-        # back and is graded on its own spelling: otherwise it would never
-        # be learned, or be mastered without ever being typed.
+        # studied, typed or graded earlier in this session. It is right, but
+        # 妻 comes back and is graded on its own spelling: otherwise it would
+        # never be learned, or be mastered without ever being typed.
         borrowed = (
             matched is not None
             and matched.id != word.id
-            and (matched.id in self._credited or matched.id in self.studied)
+            and (
+                matched.id in self._credited
+                or matched.id in self._recorded
+                or matched.id in self.studied
+            )
         )
         recorded = first_attempt and not borrowed
         graded = recorded and word.id in self.gradable
@@ -379,6 +383,7 @@ class Session:
                     review(current, correct, self._clock()) if graded
                     else practise(current, correct)
                 )
+            self._recorded.add(word.id)
 
         self._queue.pop(0)
         self._asked.add(word.id)

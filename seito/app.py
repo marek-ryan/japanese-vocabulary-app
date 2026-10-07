@@ -10,6 +10,8 @@ import argparse
 import hashlib
 import importlib
 import logging
+import math
+import os
 import random
 import sys
 import tempfile
@@ -47,6 +49,9 @@ GTK_NEEDED = (4, 12)
 ADW_NEEDED = (1, 5)
 # What a shell reports for a process ended by Ctrl+C.
 INTERRUPTED = 130
+NO_DISPLAY = (
+    "No display to open a window on. Start Seito from a desktop session."
+)
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +85,12 @@ class AppContext:
 
     def today(self) -> date:
         return self.clock().date()
+
+    def seconds_to_midnight(self) -> int:
+        """Whole seconds until the next day starts, rounded up."""
+        now = self.clock()
+        midnight = datetime.combine(now.date() + timedelta(days=1), time())
+        return math.ceil((midnight - now).total_seconds())
 
     def overview(self, settings: Settings | None = None) -> Overview:
         """Counts for the start screen, using the given or saved settings."""
@@ -216,6 +227,31 @@ def qt_available() -> bool:
     except ImportError:
         return False
     return True
+
+
+def display_available(ui_name: str, platform: str = sys.platform) -> bool:
+    """False when no window can be opened, as over SSH without X forwarding.
+
+    Checked before the window is built: without a display GTK fails with a
+    page of warnings and Qt aborts the whole process.
+    """
+    if platform in ("win32", "darwin"):
+        return True
+    if ui_name == "gtk":
+        import gi
+
+        gi.require_version("Gdk", "4.0")
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gdk, Gtk
+
+        # Once GTK has been set up, which PyGObject may already have done
+        # on import, init_check() returns True with or without a display.
+        Gtk.init_check()
+        return Gdk.Display.get_default() is not None
+    return any(
+        os.environ.get(name)
+        for name in ("QT_QPA_PLATFORM", "DISPLAY", "WAYLAND_DISPLAY")
+    )
 
 
 def choose_ui(requested: str | None, platform: str = sys.platform) -> str:
@@ -493,6 +529,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ui_name = choose_ui(args.ui)
     except UiUnavailable as error:
         print(error, file=sys.stderr)
+        return 1
+    if not display_available(ui_name):
+        print(NO_DISPLAY, file=sys.stderr)
         return 1
 
     # PyGObject quits the main loop on Ctrl+C and then raises

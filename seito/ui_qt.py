@@ -37,11 +37,13 @@ from PySide6.QtGui import (
     QFontDatabase,
     QGuiApplication,
     QIcon,
+    QKeySequence,
     QPainter,
     QPalette,
     QPen,
     QPixmap,
     QResizeEvent,
+    QShortcut,
     QShowEvent,
     QWheelEvent,
 )
@@ -248,8 +250,7 @@ QLabel[role="verdict"][state="correct"] {{ color: {t.good}; }}
 QLabel[role="verdict"][state="again"] {{ color: {t.good}; }}
 QLabel[role="verdict"][state="wrong"] {{ color: {t.bad}; }}
 QLabel[role="expected"] {{ font-size: 16pt; }}
-QLabel[role="expected"][state="wrong"],
-QLabel[role="expected"][state="again"] {{
+QLabel[role="expected"][state="wrong"] {{
     font-size: 22pt;
     font-weight: 700;
 }}
@@ -455,6 +456,18 @@ def make_card(layout: QLayout) -> QFrame:
     layout.setContentsMargins(16, 14, 16, 14)
     card.setLayout(layout)
     return card
+
+
+def add_shortcut(
+    widget: QWidget,
+    keys: str,
+    slot: Callable[[], object],
+    context: Qt.ShortcutContext = Qt.ShortcutContext.WindowShortcut,
+) -> QShortcut:
+    shortcut = QShortcut(QKeySequence(keys), widget)
+    shortcut.setContext(context)
+    shortcut.activated.connect(slot)
+    return shortcut
 
 
 def clamp(
@@ -888,7 +901,7 @@ class StudyPage(QWidget):
         )
         self.also_label = make_label("", wrap=True)
         self.answer_label = make_label("", wrap=True)
-        values = {
+        self.feedback_values = {
             "prompt": self.previous_label,
             "expected": self.expected_label,
             "also": self.also_label,
@@ -901,7 +914,7 @@ class StudyPage(QWidget):
         for row, (key, caption) in enumerate(labels.FEEDBACK_ROWS):
             name = make_label(caption, "muted")
             details.addWidget(name, row, 0, Qt.AlignmentFlag.AlignVCenter)
-            details.addWidget(values[key], row, 1)
+            details.addWidget(self.feedback_values[key], row, 1)
             self.feedback_captions[key] = name
         details.setColumnStretch(1, 1)
         feedback_layout = QVBoxLayout()
@@ -956,11 +969,12 @@ class StudyPage(QWidget):
         self.previous_label.setText("-")
         self.expected_label.setText("-")
         self.answer_label.setText("-")
-        self._show_also(False)
+        self._show_row("expected", True)
+        self._show_row("also", False)
 
-    def _show_also(self, shown: bool) -> None:
-        self.also_label.setVisible(shown)
-        self.feedback_captions["also"].setVisible(shown)
+    def _show_row(self, key: str, shown: bool) -> None:
+        self.feedback_values[key].setVisible(shown)
+        self.feedback_captions[key].setVisible(shown)
 
     def _show_current(self) -> None:
         session = self.session
@@ -1000,9 +1014,10 @@ class StudyPage(QWidget):
         self._set_state(labels.answer_state(result))
         shown, others = labels.feedback_words(self._ctx.words, result)
         self.verdict_label.setText(labels.verdict(result))
-        self.expected_label.setText(shown.display)
+        self.expected_label.setText(shown.display if shown else "")
+        self._show_row("expected", shown is not None)
         self.also_label.setText(", ".join(others))
-        self._show_also(bool(others))
+        self._show_row("also", bool(others))
         self.previous_label.setText(result.word.english)
         self.answer_label.setText(breakable(result.answer))
 
@@ -1109,6 +1124,7 @@ class ProgressDialog(QDialog):
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.buttons.rejected.connect(self.reject)
+        add_shortcut(self, "Ctrl+W", self.reject)
         self.close_button = self.buttons.button(
             QDialogButtonBox.StandardButton.Close
         )
@@ -1287,6 +1303,16 @@ class MainWindow(QMainWindow):
         self._counts_day: date | None = None
         self.setWindowTitle(ctx.title)
         self.setWindowIcon(app_icon())
+        # As in the GTK version: Ctrl+Q quits from any Seito window, Ctrl+W
+        # closes the window it is pressed in.
+        add_shortcut(
+            self, "Ctrl+Q", self.close, Qt.ShortcutContext.ApplicationShortcut,
+        )
+        add_shortcut(self, "Ctrl+W", self.close)
+        self._midnight = QTimer(self)
+        self._midnight.setSingleShot(True)
+        self._midnight.setTimerType(Qt.TimerType.PreciseTimer)
+        self._midnight.timeout.connect(self._day_ended)
 
         self.start_page = StartPage(ctx)
         self.study_page = StudyPage(ctx)
@@ -1352,6 +1378,7 @@ class MainWindow(QMainWindow):
     def refresh_start(self) -> None:
         """Reload the start page's numbers, or say why they can't be read."""
         self._counts_day = self.ctx.today()
+        self._wake_at_midnight()
         try:
             self.start_page.refresh()
         except StoreError as error:
@@ -1359,6 +1386,19 @@ class MainWindow(QMainWindow):
                 self.show_store_error(error)
             else:
                 self._pending_error = error
+
+    def _wake_at_midnight(self) -> None:
+        """Read the counts again when the day ends, if Start still shows.
+
+        A timer may not count the time the computer sleeps, so the window
+        becoming active again is checked as well.
+        """
+        # A second late, so the clock is surely in the new day.
+        self._midnight.start((self.ctx.seconds_to_midnight() + 1) * 1000)
+
+    def _day_ended(self) -> None:
+        if self.stack.currentWidget() is self.start_page:
+            self.refresh_start()
 
     def start_session(self) -> None:
         try:
@@ -1443,6 +1483,7 @@ class MainWindow(QMainWindow):
         box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         box.setInformativeText(body)
         box.finished.connect(self._message_closed)
+        add_shortcut(box, "Ctrl+W", box.close)
         self.message = box
         # Not modal, like Progress, so closing the window still quits.
         box.setWindowModality(Qt.WindowModality.NonModal)

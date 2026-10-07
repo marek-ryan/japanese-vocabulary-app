@@ -14,6 +14,7 @@ import logging
 import signal
 import sys
 import traceback
+import unicodedata
 from collections.abc import Callable
 from datetime import date
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -242,7 +243,9 @@ def _stat_row(
     """Tiles side by side that wrap onto a second line in a narrow window.
 
     The tiles only show numbers, so focus skips the whole box: a flow box
-    with no focusable child would otherwise keep Tab from leaving it.
+    with no focusable child would otherwise keep Tab from leaving it. The
+    pointer passes through them too, so they don't light up on hover as if
+    they could be clicked.
     """
     row = Gtk.FlowBox(
         homogeneous=True,
@@ -256,7 +259,7 @@ def _stat_row(
     values = {}
     for key, caption in captions.items():
         tile, values[key] = _stat_tile(caption)
-        row.append(tile)
+        row.append(Gtk.FlowBoxChild(child=tile, can_target=False))
     return row, values
 
 
@@ -312,6 +315,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         self.overview: Overview | None = None
         self._error_dialog: Adw.AlertDialog | None = None
         self._counts_day: date | None = None
+        self._midnight_timer = 0
         self.set_default_size(720, self._default_height())
 
         self.title_widget = Adw.WindowTitle(title=ctx.title)
@@ -337,6 +341,9 @@ class SeitoWindow(Adw.ApplicationWindow):
         self._show_page("start")
         self.start_button.grab_focus()
         self.connect("notify::is-active", self.on_active_changed)
+        # Not "destroy": the pending timer keeps the window alive, so that
+        # would never come.
+        self.connect("unrealize", self.on_unrealize)
         _add_close_keys(self, self)
         _install_css(self.get_display())
         _install_close_hook()
@@ -378,7 +385,8 @@ class SeitoWindow(Adw.ApplicationWindow):
             self.mode_checks[mode] = check
 
         # Text that isn't a length in range puts the last value back, as in
-        # the Qt version, instead of becoming 1.
+        # the Qt version, instead of becoming 1. A number above the maximum
+        # is lowered to it as it is typed.
         self.length_row = Adw.SpinRow(
             title=labels.LENGTH,
             adjustment=Gtk.Adjustment(
@@ -387,6 +395,7 @@ class SeitoWindow(Adw.ApplicationWindow):
             ),
             update_policy=Gtk.SpinButtonUpdatePolicy.IF_VALID,
         )
+        self.length_row.connect("changed", self.on_length_changed)
         session_group.add(self.length_row)
 
         words = self.ctx.words
@@ -617,6 +626,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         would look like lost progress, and the error goes to a dialog.
         """
         self._counts_day = self.ctx.today()
+        self._wake_at_midnight()
         try:
             overview = self.ctx.overview()
         except Exception:
@@ -639,6 +649,26 @@ class SeitoWindow(Adw.ApplicationWindow):
                 )
         self._update_mode_rows()
 
+    def _wake_at_midnight(self) -> None:
+        """Read the counts again when the day ends, if Start still shows.
+
+        A timer may not count the time the computer sleeps, so the window
+        becoming active again is checked as well.
+        """
+        if self._midnight_timer:
+            GLib.source_remove(self._midnight_timer)
+        # A second late, so the clock is surely in the new day.
+        self._midnight_timer = GLib.timeout_add_seconds(
+            self.ctx.seconds_to_midnight() + 1, self.on_midnight,
+        )
+
+    @guarded
+    def on_midnight(self) -> bool:
+        self._midnight_timer = 0
+        if self.stack.get_visible_child_name() == "start":
+            self.refresh_start()
+        return GLib.SOURCE_REMOVE
+
     @guarded
     def on_active_changed(self, _window: Gtk.Window, _pspec: Any) -> None:
         """Bring the start page's counts up to date on a new day."""
@@ -649,9 +679,23 @@ class SeitoWindow(Adw.ApplicationWindow):
         ):
             self.refresh_start()
 
+    def on_unrealize(self, _window: Gtk.Window) -> None:
+        if self._midnight_timer:
+            GLib.source_remove(self._midnight_timer)
+            self._midnight_timer = 0
+
     @guarded
     def on_mode_toggled(self, _check: Gtk.CheckButton) -> None:
         self._update_mode_rows()
+
+    @guarded
+    def on_length_changed(self, row: Adw.SpinRow) -> None:
+        # The row's input signal can't hand a value back to GTK from
+        # Python, and with IF_VALID the row would put the old length back
+        # for 500.
+        text = unicodedata.normalize("NFKC", row.get_text()).strip()
+        if text.isascii() and text.isdigit() and int(text) > MAX_LENGTH:
+            row.set_text(str(MAX_LENGTH))
 
     @guarded
     def on_start_clicked(self, _widget: Gtk.Widget) -> None:
@@ -686,15 +730,17 @@ class SeitoWindow(Adw.ApplicationWindow):
 
         shown, others = labels.feedback_words(self.ctx.words, result)
         values = self.feedback_values
-        values["expected"].set_label(shown.display)
+        values["expected"].set_label(shown.display if shown else "")
         # Large when there is a word to learn from it.
-        if state == "correct":
-            values["expected"].remove_css_class("title-2")
-        else:
+        if state == "wrong":
             values["expected"].add_css_class("title-2")
+        else:
+            values["expected"].remove_css_class("title-2")
         values["also"].set_label(", ".join(others))
-        for widget in (values["also"], self.feedback_captions["also"]):
-            widget.set_visible(bool(others))
+        rows = {"expected": shown is not None, "also": bool(others)}
+        for key, visible in rows.items():
+            for widget in (values[key], self.feedback_captions[key]):
+                widget.set_visible(visible)
         values["prompt"].set_label(result.word.english)
         values["answer"].set_label(result.answer)
         self.feedback.set_visible(True)
@@ -786,6 +832,10 @@ class SeitoWindow(Adw.ApplicationWindow):
 
     @guarded
     def on_progress_clicked(self, _button: Gtk.Button) -> None:
+        # A quick second click lands on the button again while the new
+        # dialog opens, and would stack a second Progress on the first.
+        if self.get_visible_dialog() is not None:
+            return
         dialog = ProgressDialog(self)
         dialog.connect("closed", self.on_dialog_closed)
         dialog.present(self)
@@ -988,6 +1038,11 @@ class ProgressDialog(Adw.Dialog):
         canvas.remove_css_class("matplotlib-canvas")
         # A focused canvas swallows every key, Escape included.
         canvas.set_focusable(False)
+        # It would also take every wheel turn over it, so the dialog only
+        # scrolled with the pointer beside the chart. The chart has no zoom.
+        for controller in list(canvas.observe_controllers()):
+            if isinstance(controller, Gtk.EventControllerScroll):
+                canvas.remove_controller(controller)
         canvas.set_size_request(-1, 220)
         return canvas
 

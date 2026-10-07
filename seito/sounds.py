@@ -46,6 +46,7 @@ class Sounds:
 
     @property
     def available(self) -> bool:
+        """True if the mixer started and at least one sound loaded."""
         return self._channel is not None and bool(self._sounds)
 
     def _start(self, directory: Path) -> None:

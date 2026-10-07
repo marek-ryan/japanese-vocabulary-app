@@ -218,22 +218,23 @@ def verdict(result: AnswerResult) -> str:
     """The heading over the feedback for an answer."""
     if result.borrowed and result.matched is not None:
         return (
-            f"Right, that is {result.matched.japanese}. This one comes back."
+            f"Right, that is {result.matched.japanese}. Another word fits "
+            "too and comes back."
         )
     return "Correct" if result.correct else "Wrong"
 
 
 def feedback_words(
     words: WordList, result: AnswerResult,
-) -> tuple[Word, list[str]]:
+) -> tuple[Word | None, list[str]]:
     """The answer to show for `result`, and the others that also fit.
 
     A right answer may spell another word with the same prompt, and that
-    word is the one shown. When it was already known, the asked word is
-    shown instead, as that is the one to learn.
+    word is the one shown. When it was already known, nothing is shown:
+    the asked word comes back, and the next try is graded.
     """
     if result.borrowed:
-        return result.word, []
+        return None, []
     shown = result.matched or result.word
     others: list[str] = []
     for word in words.same_prompt(result.word):

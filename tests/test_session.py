@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from seito import labels
 from seito.session import (
     InvalidRange,
     NothingToStudy,
@@ -282,6 +283,12 @@ def test_sibling_already_credited_brings_the_other_word_back(
     assert set(store.all_progress()) == {395}
     assert session.current.japanese == "妻"
     assert session.done == 1
+    # つま is not shown, so typing it next is still a first attempt.
+    assert labels.answer_state(again) == "again"
+    assert labels.verdict(again) == (
+        "Right, that is 女. Another word fits too and comes back."
+    )
+    assert labels.feedback_words(words, again) == (None, [])
 
     last = session.submit("つま")
     assert last.graded and last.first_attempt and last.finished
@@ -289,6 +296,32 @@ def test_sibling_already_credited_brings_the_other_word_back(
     summary = session.summary
     assert (summary.words, summary.answers, summary.mistakes) == (2, 3, 0)
     assert summary.first_try == 2
+
+
+def test_sibling_graded_earlier_in_the_session_brings_the_other_word_back(
+    words, store, clock,
+):
+    # おんな typed for 妻 grades 妻. つま typed for 女 after that shows that
+    # 妻 is known, not 女, so neither word is scheduled on the other's
+    # spelling alone.
+    settings = Settings(mode=Mode.RANGE, range_start=395, range_end=396)
+    session = next(
+        session for seed in range(20)
+        if (session := begin(words, store, clock, settings, seed)).current.id
+        == 396
+    )
+    first = session.submit("おんな")
+    assert first.graded and first.matched.id == 395 and not first.borrowed
+    assert set(store.all_progress()) == {396}
+
+    again = session.submit("つま")
+    assert again.word.id == 395 and again.borrowed and not again.graded
+    assert set(store.all_progress()) == {396}
+    assert session.current.id == 395
+
+    last = session.submit("おんな")
+    assert last.graded and last.first_attempt and last.finished
+    assert set(store.all_progress()) == {395, 396}
 
 
 def test_sibling_studied_before_brings_the_other_word_back(
@@ -325,7 +358,9 @@ def test_review_needs_its_own_spelling_once_the_sibling_is_studied(
     assert result.correct and result.borrowed and not result.graded
     assert store.get_progress(396) == learned(396, today)
     assert session.current.id == 396
+    assert labels.feedback_words(words, result) == (None, [])
 
+    # Nothing gave つま away, so this is a real first recall.
     assert session.submit("つま").graded
     assert session.is_finished
     assert store.get_progress(396).reps == 3
@@ -730,7 +765,6 @@ def test_overview_counts(words, store, clock):
         )
     )
     overview = build_overview(words, store, Settings(), today)
-    assert overview.total == 1000
     assert overview.studied == 3
     assert overview.due == 2
     assert overview.mastered == 1
@@ -738,9 +772,7 @@ def test_overview_counts(words, store, clock):
     assert overview.new_today == 9
     assert overview.accuracy == 80
     first, second = overview.categories[:2]
-    assert (first.label, first.total, first.new) == (
-        "Beginner (1-200)", 200, 198,
-    )
+    assert (first.label, first.new) == ("Beginner (1-200)", 198)
     assert (second.number, second.new) == (2, 199)
     assert [c.name for c in overview.categories][-1] == "Expert"
 
@@ -765,7 +797,7 @@ def test_repeated_entry_is_not_new_in_its_group_once_studied(
         info for info in overview.categories
         if info.first <= second <= info.last
     )
-    assert group.new == group.total - 1
+    assert group.new == group.last - group.first
 
 
 def test_overview_ignores_unknown_ids(words, store):

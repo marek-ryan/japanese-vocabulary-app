@@ -16,6 +16,7 @@ from matplotlib.dates import (
     AutoDateLocator,
     ConciseDateFormatter,
     date2num,
+    num2date,
 )
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
@@ -72,6 +73,10 @@ MODE_NAMES = {
 MODE_MARKERS = {Mode.SRS: "o", Mode.RANGE: "s", Mode.DIFFICULT: "D"}
 # Room for one date label, so narrow windows get fewer ticks.
 INCHES_PER_TICK = 0.75
+# The chart covers this many days up to the latest session, so old
+# sessions, such as imported ones, don't squeeze recent study into a corner.
+# The history table still lists every session.
+CHART_DAYS = 60
 
 
 class _FittingDateLocator(AutoDateLocator):
@@ -95,14 +100,29 @@ class _FittingDateLocator(AutoDateLocator):
         return super().__call__()
 
 
-def _day_formatter(locator: AutoDateLocator) -> ConciseDateFormatter:
-    """Dates as "Sep 15", so no tick depends on another for its month."""
-    formatter = ConciseDateFormatter(locator)
-    # Index 2 is the level used when the ticks are days apart.
-    formatter.formats[2] = "%b %d"
-    formatter.zero_formats[2] = "%b %d"
-    formatter.offset_formats[2] = "%Y"
-    return formatter
+class _DayFormatter(ConciseDateFormatter):
+    """Dates as "Sep 15", so no tick depends on another for its month.
+
+    The year goes beside the axis, both years when the ticks span two.
+    """
+
+    def __init__(self, locator: AutoDateLocator) -> None:
+        super().__init__(locator)
+        # Index 2 is the level used when the ticks are days apart.
+        self.formats[2] = "%b %d"
+        self.zero_formats[2] = "%b %d"
+        self.offset_formats[2] = "%Y"
+        self._years: list[int] = []
+
+    def format_ticks(self, values: Sequence[float]) -> list[str]:
+        self._years = sorted({num2date(value).year for value in values})
+        return super().format_ticks(values)
+
+    def get_offset(self) -> str:
+        offset = super().get_offset()
+        if offset and len(self._years) > 1:
+            return f"{self._years[0]}-{self._years[-1]}"
+        return offset
 
 
 def _day_of(moment: datetime) -> datetime:
@@ -146,7 +166,8 @@ def build_progress_figure(
     """Plot each session's success rate against the day it finished.
 
     Args:
-        records: sessions in any order; rows without answers are skipped.
+        records: sessions in any order; rows without answers are skipped,
+            and so are sessions more than CHART_DAYS before the latest.
         dark: use the dark palette.
         background: colour behind the plot, to blend with the window.
         font: the interface's font family, used when matplotlib has it.
@@ -170,12 +191,18 @@ def _plot(
     # Sorted by the full time so a day's sessions join up in order, then
     # placed on their day: a session at 23:50 belongs to that date's tick,
     # not next to the following one.
+    answered = sorted(
+        (record for record in records if record.accuracy is not None),
+        key=lambda record: record.finished,
+    )
+    if answered:
+        since = answered[-1].finished.date() - timedelta(days=CHART_DAYS)
+        answered = [
+            record for record in answered if record.finished.date() > since
+        ]
     points = [
         (_day_of(record.finished), record.accuracy, record.mode)
-        for record in sorted(
-            (record for record in records if record.accuracy is not None),
-            key=lambda record: record.finished,
-        )
+        for record in answered
     ]
 
     for side in ("top", "right"):
@@ -227,7 +254,7 @@ def _plot(
         minticks=2, maxticks=8, interval_multiples=False,
     )
     axes.xaxis.set_major_locator(locator)
-    axes.xaxis.set_major_formatter(_day_formatter(locator))
+    axes.xaxis.set_major_formatter(_DayFormatter(locator))
     axes.xaxis.get_offset_text().set_color(theme.muted)
     first, last = times[0], times[-1]
     if last - first < timedelta(days=2):

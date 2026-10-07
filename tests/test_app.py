@@ -3,7 +3,7 @@ import signal
 import subprocess
 import sys
 import types
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -56,6 +56,7 @@ def fake_ui(monkeypatch):
     monkeypatch.setitem(sys.modules, "seito.ui_qt", module)
     monkeypatch.setattr(app, "qt_available", lambda: True)
     monkeypatch.setattr(app, "gtk_available", lambda: True)
+    monkeypatch.setattr(app, "display_available", lambda ui_name: True)
     module.calls = calls
     return module
 
@@ -140,6 +141,41 @@ def test_missing_pyside_is_reported(monkeypatch):
     assert app.qt_available() is False
 
 
+def test_qt_needs_a_display_on_linux(monkeypatch):
+    for name in ("QT_QPA_PLATFORM", "DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
+    assert not app.display_available("qt", "linux")
+    assert app.display_available("qt", "win32")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert app.display_available("qt", "linux")
+    monkeypatch.delenv("WAYLAND_DISPLAY")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    assert app.display_available("qt", "linux")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="X11 and Wayland")
+def test_gtk_without_a_display_is_noticed():
+    result = run_python(
+        "from seito import app\n"
+        "print(app.gtk_available() and app.display_available('gtk'))",
+        DISPLAY="", WAYLAND_DISPLAY="",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+    assert not result.stderr
+
+
+def test_no_display_is_reported_before_anything_starts(
+    fake_ui, monkeypatch, capsys, tmp_path,
+):
+    monkeypatch.setattr(app, "display_available", lambda ui_name: False)
+    target = tmp_path / "progress"
+    assert main(["--ui", "qt", "--data-dir", str(target)]) == 1
+    assert capsys.readouterr().err.strip() == app.NO_DISPLAY
+    assert not fake_ui.calls
+    assert not target.exists()
+
+
 # ----------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------
@@ -210,6 +246,12 @@ def test_ui_gets_a_working_context(fake_ui, tmp_path):
         assert len(rows) == 1
         assert rows[0].answers == 1
         assert Settings.from_dict(store.load_settings()).range_end == 5
+
+
+def test_seconds_to_midnight(ctx, clock):
+    assert ctx.seconds_to_midnight() == 15 * 3600
+    clock.now = datetime(2026, 10, 6, 23, 59, 59, 500000)
+    assert ctx.seconds_to_midnight() == 1
 
 
 def test_each_data_folder_gets_its_own_app_id(tmp_path):
@@ -452,6 +494,38 @@ def test_late_session_sits_on_its_own_day():
     line = figure.axes[0].get_lines()[0]
     assert line.get_xdata()[0] == datetime(2026, 10, 6)
     assert "Oct 06" in tick_labels(figure)
+
+
+def session_on(day: date, answers: int = 10, mistakes: int = 1):
+    return SessionRecord(
+        finished=datetime.combine(day, time(20, 0)), mode=Mode.SRS,
+        words=answers - mistakes, answers=answers, mistakes=mistakes,
+    )
+
+
+def test_chart_leaves_out_sessions_long_before_the_latest():
+    # Imported sessions from a year ago would squeeze the new ones into
+    # the right edge.
+    old = [session_on(date(2025, 9, 15)), session_on(date(2026, 1, 29))]
+    recent = [session_on(date(2026, 10, day)) for day in range(7, 21)]
+    figure = build_progress_figure(old + recent)
+    render(figure)
+    axes = figure.axes[0]
+    days = {value.date() for value in axes.get_lines()[0].get_xdata()}
+    assert days == {record.finished.date() for record in recent}
+    low, high = axes.get_xlim()
+    assert high - low < 20
+    assert axes.xaxis.get_offset_text().get_text() == "2026"
+
+
+def test_chart_names_both_years_across_new_year():
+    records = [
+        session_on(date(2025, 12, 1) + timedelta(days=day))
+        for day in range(0, 50, 5)
+    ]
+    figure = build_progress_figure(records)
+    render(figure)
+    assert figure.axes[0].xaxis.get_offset_text().get_text() == "2025-2026"
 
 
 def test_narrow_chart_has_fewer_ticks():

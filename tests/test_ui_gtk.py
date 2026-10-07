@@ -198,11 +198,26 @@ class XInput:
     def click_at(self, x: int, y: int) -> None:
         self.move(x, y)
         pump(0.05)
+        self.click_here()
+
+    def click_here(self) -> None:
+        """Click where the pointer is, without moving it first."""
         self.xtst.XTestFakeButtonEvent(self.display, 1, 1, 0)
         self.sync()
         pump(0.05)
         self.xtst.XTestFakeButtonEvent(self.display, 1, 0, 0)
         self.sync()
+
+    def wheel_at(self, x: int, y: int, notches: int) -> None:
+        """Turn the wheel at a point, down for positive `notches`."""
+        self.move(x, y)
+        pump(0.05)
+        button = 5 if notches > 0 else 4
+        for _ in range(abs(notches)):
+            self.xtst.XTestFakeButtonEvent(self.display, button, 1, 0)
+            self.xtst.XTestFakeButtonEvent(self.display, button, 0, 0)
+            self.sync()
+            pump(0.05)
 
     def _keycode(self, keysym: int) -> int:
         code = self.x11.XKeysymToKeycode(self.display, keysym)
@@ -376,7 +391,8 @@ class Driver:
             return point
         return None
 
-    def click(self, widget: Gtk.Widget, settle: float = 0.25) -> None:
+    def on_screen(self, widget: Gtk.Widget) -> tuple[int, int]:
+        """The widget's centre on the screen, once a click lands on it."""
         wait_until(
             lambda: self.centre(widget) is not None,
             what=f"{widget} to take clicks",
@@ -385,8 +401,15 @@ class Driver:
         point = self.centre(widget)
         dx, dy = native.get_surface_transform()
         xid = GdkX11.X11Surface.get_xid(native.get_surface())
-        self.x.click_at(*self.x.to_root(xid, point.x + dx, point.y + dy))
+        return self.x.to_root(xid, point.x + dx, point.y + dy)
+
+    def click(self, widget: Gtk.Widget, settle: float = 0.25) -> None:
+        self.x.click_at(*self.on_screen(widget))
         pump(settle)
+
+    def wheel(self, widget: Gtk.Widget, notches: int) -> None:
+        self.x.wheel_at(*self.on_screen(widget), notches)
+        pump(0.3)
 
     def click_text(self, check: Gtk.CheckButton) -> None:
         """Click the words of a check button, not its box."""
@@ -534,6 +557,21 @@ def test_start_page_shows_the_overview(demo_ui):
     assert window.title_widget.get_title() == "Seito (demo)"
 
 
+def test_stat_tiles_do_not_light_up_under_the_pointer(ui):
+    tile = ui.window.start_stats["due"].get_parent()
+    child = tile.get_parent()
+    assert isinstance(child, Gtk.FlowBoxChild)
+    native = tile.get_native()
+    local = Graphene.Point()
+    local.x, local.y = tile.get_width() / 2, tile.get_height() / 2
+    ok, point = tile.compute_point(native, local)
+    assert ok
+    dx, dy = native.get_surface_transform()
+    ui.x.move(*ui.x.to_root(ui.xid, point.x + dx, point.y + dy))
+    pump(0.3)
+    assert not child.get_state_flags() & Gtk.StateFlags.PRELIGHT
+
+
 def test_mode_radios_toggle_from_their_text(ui):
     window = ui.window
     checks = window.mode_checks
@@ -666,6 +704,11 @@ def test_length_buttons_and_typed_length(ui):
     ui.key("BackSpace")
     ui.key("Tab")
     assert row.get_value() == 19
+    # A length above the maximum becomes the maximum, as typed.
+    ui.fill(text, "500")
+    assert row.get_text() == "100"
+    ui.key("Tab")
+    assert row.get_value() == 100
 
     ui.fill(text, "3")
     ui.click(ui.window.start_button)
@@ -894,6 +937,36 @@ def test_another_word_for_the_prompt_and_katakana_are_accepted(ui):
     ui.wait_for_page("results")
 
 
+def test_known_word_for_a_shared_prompt_hides_the_asked_one(ui):
+    # 誰 is studied, so だれ for どなた is right but どなた comes back, and
+    # its answer is not given away.
+    window = ui.window
+    window.ctx.store.save_progress(Progress(word_id=89, seen=1, correct=1))
+    ui.start_range(721, 721)
+    ui.answer("だれ")
+    status = window.feedback_status
+    assert status.get_label() == (
+        "Right, that is 誰. Another word fits too and comes back."
+    )
+    assert status.has_css_class("success")
+    assert not status.has_css_class("error")
+    values, captions = window.feedback_values, window.feedback_captions
+    for key in ("expected", "also"):
+        assert not values[key].get_visible()
+        assert not captions[key].get_visible()
+    assert "どなた" not in values["expected"].get_label()
+    assert values["prompt"].get_label() == "who"
+    assert values["answer"].get_label() == "だれ"
+    assert ui.page() == "study"
+    assert window.prompt_label.get_label() == "who"
+    assert window.session.current.id == 721
+
+    ui.answer("ちがう")
+    assert status.get_label() == "Wrong"
+    assert values["expected"].get_visible()
+    assert values["expected"].get_label() == "どなた"
+
+
 def test_input_method_commit_then_enter_submits(ui):
     window = ui.window
     shigoto = word_id(window.ctx.words, "仕事")
@@ -982,6 +1055,20 @@ def chart_canvas(dialog: ui_gtk.ProgressDialog):
     canvases = find(dialog, FigureCanvasGTK4Agg)
     assert len(canvases) == 1
     return canvases[0]
+
+
+def test_double_click_opens_one_progress(ui):
+    # With the pointer held still, the second click reached the button
+    # again through the dialog as it opened.
+    window = ui.window
+    ui.x.click_at(*ui.on_screen(window.progress_button))
+    pump(0.15)
+    ui.x.click_here()
+    ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    pump(0.3)
+    assert len(find(window, ui_gtk.ProgressDialog)) == 1
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
 
 
 def test_closing_progress_mid_session_returns_to_the_answer(ui):
@@ -1085,6 +1172,14 @@ def test_progress_scrolls_in_a_quarter_screen_window(app, demo_ctx, xinput):
         # Opened at the top, with the history further down.
         assert position.get_value() == 0
         assert position.get_upper() > position.get_page_size()
+        # The wheel scrolls over the chart too, both ways.
+        canvas = chart_canvas(dialog)
+        driver.wheel(canvas, 2)
+        down = position.get_value()
+        assert down > 0
+        driver.wheel(canvas, -2)
+        assert position.get_value() < down
+
         position.set_value(position.get_upper())
         pump(0.3)
         found, bounds = dialog.table.compute_bounds(dialog)
@@ -1308,6 +1403,30 @@ def test_counts_are_read_again_on_a_new_day(ui, clock):
     clock.advance(days=1)
     window.notify("is-active")
     assert window.start_stats["due"].get_label() == "1"
+
+
+def test_counts_are_read_again_at_midnight(ui, clock, monkeypatch):
+    # The window can stay focused from evening to morning.
+    window = ui.window
+    timers: list[int] = []
+    add_timer = GLib.timeout_add_seconds
+
+    def record(seconds: int, callback: Callable[[], bool]) -> int:
+        timers.append(seconds)
+        return add_timer(seconds, callback)
+
+    monkeypatch.setattr(GLib, "timeout_add_seconds", record)
+    window.refresh_start()
+    # 09:00 now, so midnight is 15 hours off, plus a second to be sure.
+    assert timers == [15 * 3600 + 1]
+    tomorrow = clock().date() + timedelta(days=1)
+    window.ctx.store.save_progress(
+        Progress(word_id=1, interval=1, reps=1, due=tomorrow, seen=1),
+    )
+    clock.advance(hours=15)
+    window.on_midnight()
+    assert window.start_stats["due"].get_label() == "1"
+    assert timers[-1] == 24 * 3600 + 1
 
 
 def test_run_returns_when_the_window_closes(ctx, xinput, data_dir):
