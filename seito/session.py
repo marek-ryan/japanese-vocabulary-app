@@ -7,9 +7,9 @@ never pushes a word's schedule ahead. A difficult-words drill still counts
 the first answer to each of its other words towards that word's accuracy,
 so practice there can take a word off the difficult list.
 
-When two words share an English prompt, either one is right. Typing the
-other word only moves the asked word's schedule while the other word has
-not been studied yet.
+When two words share an English prompt, either one is right. Once the
+other word has been studied, typing it moves nothing and the asked word
+comes back, so each word is learned by typing it.
 """
 
 from __future__ import annotations
@@ -161,6 +161,7 @@ def build_overview(
 ) -> Overview:
     progress = store.all_progress()
     known = [item for item in progress.values() if words.get(item.word_id)]
+    studied = _studied_words(words, progress)
     seen = sum(item.seen for item in known)
     correct = sum(item.correct for item in known)
     categories = []
@@ -173,14 +174,14 @@ def build_overview(
                 first=members[0].id,
                 last=members[-1].id,
                 total=len(members),
-                new=sum(1 for word in members if word.id not in progress),
+                new=sum(1 for word in members if _entry(word) not in studied),
             )
         )
     due = _known_words(words, (item for item in known if item.is_due(today)))
+    # The two 何 are one word, so they are counted once.
     return Overview(
         total=len(words),
-        studied=len(known),
-        # The second 何 is the same word, so it is not counted twice.
+        studied=len(studied),
         due=len(_unique(due)),
         new_today=max(
             0, settings.new_per_day - introduced_today(known, today),
@@ -233,7 +234,8 @@ class AnswerResult:
     """What one submitted answer did.
 
     `matched` is the word the answer spelled. It differs from `word` when
-    another word shares the English prompt.
+    another word shares the English prompt. `borrowed` means that word is
+    already known, so the answer changed nothing and `word` comes back.
     """
 
     word: Word
@@ -242,11 +244,8 @@ class AnswerResult:
     matched: Word | None
     first_attempt: bool
     graded: bool
+    borrowed: bool
     finished: bool
-
-    @property
-    def expected(self) -> str:
-        return self.word.display
 
 
 @dataclass(frozen=True)
@@ -305,6 +304,7 @@ class Session:
         self.started = clock()
         self._clock = clock
         self._queue = list(queue)
+        self._asked: set[int] = set()
         self._attempted: set[int] = set()
         self._credited: set[int] = set()
         self._answers = 0
@@ -328,10 +328,6 @@ class Session:
     def done(self) -> int:
         """Words typed correctly so far."""
         return self._done
-
-    @property
-    def remaining(self) -> int:
-        return self.total - self._done
 
     @property
     def answers(self) -> int:
@@ -364,8 +360,9 @@ class Session:
         correct = matched is not None
         first_attempt = word.id not in self._attempted
         # おんな typed for 妻 shows that 女 is known, not 妻, once 女 has been
-        # studied or typed earlier in this session. It is right, but changes
-        # no progress: otherwise 妻 could be mastered without being typed.
+        # studied or typed earlier in this session. It is right, but 妻 comes
+        # back and is graded on its own spelling: otherwise it would never
+        # be learned, or be mastered without ever being typed.
         borrowed = (
             matched is not None
             and matched.id != word.id
@@ -374,21 +371,28 @@ class Session:
         recorded = first_attempt and not borrowed
         graded = recorded and word.id in self.gradable
         if graded or (recorded and word.id in self.practised):
-            current = self.store.get_progress(word.id) or Progress(word.id)
-            self.store.save_progress(
-                review(current, correct, self._clock()) if graded
-                else practise(current, correct)
-            )
+            # One transaction, so another window on the same folder can't
+            # save this word in between.
+            with self.store.transaction():
+                current = self.store.get_progress(word.id) or Progress(word.id)
+                self.store.save_progress(
+                    review(current, correct, self._clock()) if graded
+                    else practise(current, correct)
+                )
 
         self._queue.pop(0)
-        self._attempted.add(word.id)
+        self._asked.add(word.id)
         self._answers += 1
-        if matched is not None:
+        if borrowed:
+            self._queue.insert(min(REQUEUE_GAP, len(self._queue)), word)
+        elif matched is not None:
+            self._attempted.add(word.id)
             self._done += 1
             self._credited.add(matched.id)
             if first_attempt:
                 self._first_try += 1
         else:
+            self._attempted.add(word.id)
             self._mistakes += 1
             self._queue.insert(min(REQUEUE_GAP, len(self._queue)), word)
 
@@ -402,6 +406,7 @@ class Session:
             matched=matched,
             first_attempt=first_attempt,
             graded=graded,
+            borrowed=borrowed,
             finished=finished,
         )
 
@@ -421,7 +426,7 @@ class Session:
         self._summary = SessionSummary(
             mode=self.mode,
             total=self.total,
-            words=len(self._attempted),
+            words=len(self._asked),
             answers=self._answers,
             mistakes=self._mistakes,
             first_try=self._first_try,
@@ -439,7 +444,7 @@ class Session:
                         self.settings.range_start if in_range else None
                     ),
                     range_end=self.settings.range_end if in_range else None,
-                    words=len(self._attempted),
+                    words=len(self._asked),
                     answers=self._answers,
                     mistakes=self._mistakes,
                 )
@@ -481,6 +486,19 @@ def _known_words(words: WordList, items: Iterable[Progress]) -> list[Word]:
     return [word for word in found if word is not None]
 
 
+def _studied_words(
+    words: WordList, progress: Mapping[int, Progress],
+) -> dict[tuple[str, str], Word]:
+    """The word that holds the progress of each studied entry.
+
+    Either 何 can be the studied one, whichever a session met first.
+    """
+    studied: dict[tuple[str, str], Word] = {}
+    for word in _known_words(words, progress.values()):
+        studied.setdefault(_entry(word), word)
+    return studied
+
+
 def _plan_srs(
     words: WordList,
     progress: dict[int, Progress],
@@ -506,7 +524,7 @@ def _plan_srs(
         settings.new_per_day - introduced_today(progress.values(), today),
     )
     room = min(budget, settings.length - len(reviews))
-    studied = {_entry(word) for word in _known_words(words, progress.values())}
+    studied = _studied_words(words, progress)
     prompts = {word.english for word in reviews}
     fresh: list[Word] = []
     for word in words.in_categories(settings.categories):
@@ -591,8 +609,14 @@ def start_session(
     else:
         if settings.mode is Mode.RANGE:
             check_range(settings.range_start, settings.range_end, words)
+            # A drill over the second 何 asks the one already studied, so
+            # the word keeps one schedule.
+            studied = _studied_words(words, progress)
             queue = _unique(
-                words.in_range(settings.range_start, settings.range_end)
+                studied.get(_entry(word), word)
+                for word in words.in_range(
+                    settings.range_start, settings.range_end,
+                )
             )
             rng.shuffle(queue)
         else:

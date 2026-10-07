@@ -133,6 +133,23 @@ def test_range_order_is_shuffled(words, store, clock):
     assert len(firsts) > 1
 
 
+def test_drill_over_the_repeated_entry_asks_the_studied_one(
+    words, store, clock,
+):
+    # 何 is in the list twice, at 358 and 506. A drill over 506 once 358 is
+    # studied asks 358, so the word keeps one schedule.
+    first, second = [word.id for word in words if word.japanese == "何"]
+    resting = learned(first, clock().date() + timedelta(days=5))
+    store.save_progress(resting)
+    settings = Settings(mode=Mode.RANGE, range_start=501, range_end=510)
+    session = begin(words, store, clock, settings)
+    assert session.new_count == 9 and session.review_count == 0
+    asked = asked_order(session)
+    assert first in asked and second not in asked
+    assert store.get_progress(first) == resting
+    assert second not in store.all_progress()
+
+
 def test_range_grades_only_new_or_due_words(words, store, clock):
     today = clock().date()
     resting = learned(1, today + timedelta(days=4))
@@ -241,50 +258,57 @@ def test_shared_prompt_reports_the_matched_word(words, store, clock):
     settings = Settings(mode=Mode.RANGE, range_start=395, range_end=395)
     session = begin(words, store, clock, settings)
     result = session.submit("つま")
-    assert result.correct
+    assert result.correct and result.graded and not result.borrowed
     assert result.word.japanese == "女"
     assert result.matched.japanese == "妻"
-    assert result.expected == "女 [おんな]"
+    assert result.finished
 
 
-def test_sibling_already_credited_does_not_grade_the_other_word(
+def test_sibling_already_credited_brings_the_other_word_back(
     words, store, clock,
 ):
-    # 女 and 妻 both mean "woman"; typing おんな twice shows only 女.
+    # 女 and 妻 both mean "woman". Once おんな has been typed for 女, it
+    # only shows that 女 is known, so 妻 comes back until つま is typed.
     settings = Settings(mode=Mode.RANGE, range_start=395, range_end=396)
     session = next(
         session for seed in range(20)
         if (session := begin(words, store, clock, settings, seed)).current.id
         == 395
     )
-    results = []
-    while session.current is not None:
-        results.append(session.submit("おんな"))
-    assert all(result.correct for result in results)
-    by_word = {result.word.japanese: result for result in results}
-    assert by_word["女"].graded
-    assert not by_word["妻"].graded
+    assert session.submit("おんな").graded
+    again = session.submit("おんな")
+    assert again.correct and again.borrowed and not again.graded
+    assert again.word.japanese == "妻" and not again.finished
     assert set(store.all_progress()) == {395}
-    assert session.summary.first_try == 2
+    assert session.current.japanese == "妻"
+    assert session.done == 1
+
+    last = session.submit("つま")
+    assert last.graded and last.first_attempt and last.finished
+    assert set(store.all_progress()) == {395, 396}
+    summary = session.summary
+    assert (summary.words, summary.answers, summary.mistakes) == (2, 3, 0)
+    assert summary.first_try == 2
 
 
-def test_sibling_studied_before_does_not_grade_the_other_word(
+def test_sibling_studied_before_brings_the_other_word_back(
     words, store, clock,
 ):
     # 誰 and どなた both mean "who". With 誰 studied in an earlier session,
-    # だれ shows that 誰 is known, not どなた.
+    # だれ shows that 誰 is known, not どなた, which is asked again.
     studied = learned(89, clock().date() + timedelta(days=30))
     store.save_progress(studied)
     settings = Settings(mode=Mode.RANGE, range_start=721, range_end=721)
-    result = begin(words, store, clock, settings).submit("だれ")
-    assert result.correct
+    session = begin(words, store, clock, settings)
+    result = session.submit("だれ")
+    assert result.correct and result.borrowed and not result.graded
     assert result.matched.id == 89
-    assert not result.graded
     assert store.get_progress(721) is None
     assert store.get_progress(89) == studied
+    assert session.current.id == 721
 
-    again = begin(words, store, clock, settings).submit("どなた")
-    assert again.graded
+    again = session.submit("どなた")
+    assert again.graded and again.first_attempt and again.finished
     assert store.get_progress(721).seen == 1
 
 
@@ -298,10 +322,13 @@ def test_review_needs_its_own_spelling_once_the_sibling_is_studied(
     session = begin(words, store, clock, settings)
     assert session.current.id == 396
     result = session.submit("おんな")
-    assert result.correct
-    assert not result.graded
+    assert result.correct and result.borrowed and not result.graded
     assert store.get_progress(396) == learned(396, today)
+    assert session.current.id == 396
+
+    assert session.submit("つま").graded
     assert session.is_finished
+    assert store.get_progress(396).reps == 3
 
 
 def test_answers_after_the_end_are_ignored(words, store, clock):
@@ -723,7 +750,22 @@ def test_overview_counts_the_repeated_entry_once(words, store, clock):
     for word in words:
         if word.japanese == "何":
             store.save_progress(learned(word.id, today))
-    assert build_overview(words, store, Settings(), today).due == 1
+    overview = build_overview(words, store, Settings(), today)
+    assert (overview.studied, overview.due) == (1, 1)
+
+
+def test_repeated_entry_is_not_new_in_its_group_once_studied(
+    words, store, clock,
+):
+    first, second = [word.id for word in words if word.japanese == "何"]
+    today = clock().date()
+    store.save_progress(learned(first, today + timedelta(days=5)))
+    overview = build_overview(words, store, Settings(), today)
+    group = next(
+        info for info in overview.categories
+        if info.first <= second <= info.last
+    )
+    assert group.new == group.total - 1
 
 
 def test_overview_ignores_unknown_ids(words, store):
