@@ -2,11 +2,6 @@
 
 *.db binary
 *.gif binary
-*.ico binary
 *.mp3 binary
 *.png binary
-*.ttf binary
 *.wav binary
-
-# The original word list, kept byte for byte with its CRLF line endings.
-data/split_japanese_words.csv -text
