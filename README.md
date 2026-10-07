@@ -4,7 +4,7 @@ Desktop app for learning the 1,000 most common Japanese words. It shows a word i
 
 ![A session: the start screen, a right answer, a wrong one with the correct form shown large, then the results](images/gtk-light-session.gif)
 
-It runs on Linux with GTK 4 and libadwaita and on Windows with Qt. Progress stays on the machine in one SQLite file.
+It runs on Linux with GTK 4 and libadwaita, and on Windows with Qt. Progress stays on the machine in one SQLite file.
 
 ## What it does
 
@@ -15,10 +15,10 @@ It runs on Linux with GTK 4 and libadwaita and on Windows with Qt. Progress stay
 - Type the answer in kana or kanji and press Enter. The next word shows straight away. The previous one stays on screen with its correct form, in large type if you got it wrong.
 - A missed word comes back after three others until it is typed right. Only the first try counts for its schedule.
 - Hiragana and katakana count the same, as do full-width and half-width characters. Spaces around the answer are ignored and an empty Enter does nothing.
-- Some prompts fit more than one word and any of them is right: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Typing the one you already know for the other counts as right, but the other comes back without its answer until you type it.
-- Stop ends a session early and keeps the answers so far. Closing the window in the middle of a session does the same.
+- Some prompts fit more than one word: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Any of them counts as right, but if you typed the other one, the asked word comes back until you type it, and its answer stays hidden.
+- Stop ends a session early and keeps the answers so far, as does closing the window.
 - A sound plays for each right and wrong answer, and a new one cuts off the last. Without an audio device Seito stays silent.
-- Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, overall accuracy, a chart of each session's success rate over the 60 days up to the latest one, and the full session history. The chart follows the light or dark theme.
+- Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, overall accuracy, a chart of each session's success rate over the 60 days up to the latest session, and the full session history. The chart follows the light or dark theme.
 
 ![Progress in dark mode: the counts, success per session marked by kind of session, and the history](images/gtk-dark-progress.png)
 
@@ -41,7 +41,7 @@ SM-2, counted in calendar days:
 - Both draw the chart with matplotlib in their own canvas, never pyplot.
 - Kanji are drawn in a Japanese font, asked for by name (Noto Sans CJK JP first), never a Chinese or Korean cut.
 - An error in a button handler shows up in a dialog instead of leaving the button dead. A data folder that can't be read or saved to is reported the same way.
-- Closing the window or the terminal it was started from, Ctrl+C and a SIGTERM from a logout all save the session in progress.
+- Closing the terminal it was started from, Ctrl+C and a SIGTERM from a logout also save the session in progress.
 
 ![The Qt version, here on Linux, after a wrong answer](images/qt-light-wrong.png)
 
@@ -60,7 +60,7 @@ SM-2, counted in calendar days:
 python main.py --demo
 ```
 
-The demo makes four weeks of made-up study history in a temporary folder and deletes it on exit. It never reads or writes your own progress. The screenshots are from the demo. `scripts/make_screenshots.py` retakes them under xvfb-run.
+The demo makes four weeks of made-up study history in a temporary folder and deletes it on exit. It never reads or writes your own progress. The screenshots are from the demo. `scripts/make_screenshots.py` retakes them under `xvfb-run`.
 
 ## Install
 
@@ -116,9 +116,14 @@ python3 -m venv .venv
 .venv/bin/python main.py
 ```
 
-Seito falls back to Qt by itself when GTK 4 or libadwaita is too old, and `--ui qt` forces it.
+In a venv, run the commands in this README with `.venv/bin/python` (`.venv\Scripts\python` on Windows) in place of `python`.
 
-In a venv, use `.venv/bin/python` (`.venv\Scripts\python` on Windows) for `python` in the commands in this README.
+## Japanese input
+
+- Linux: fcitx5 or IBus with Mozc (`fcitx5-mozc`, `ibus-mozc`).
+- The PySide6 wheel from pip has an input plugin for IBus but not for fcitx5, so the Qt version on Linux needs IBus.
+- Windows: the Microsoft IME. Add Japanese under Settings, Time & language.
+- With an IME the first Enter confirms the conversion and the second one submits the answer.
 
 ## Coming from the old version
 
@@ -133,16 +138,9 @@ python main.py --import-from path/to/old/data
 - Words are matched by Japanese and English, so the reading fixes keep their progress. Anything unreadable stops the import before the database changes.
 - Ease above 2.5 is lowered to 2.5 and review gaps are capped at 365 days. A data folder takes one import.
 
-## Japanese input
-
-- Linux: fcitx5 or IBus with Mozc (`fcitx5-mozc`, `ibus-mozc`).
-- The PySide6 wheel from pip has an input plugin for IBus but not for fcitx5, so the Qt version on Linux needs IBus.
-- Windows: the Microsoft IME. Add Japanese under Settings, Time & language.
-- With an IME the first Enter confirms the conversion and the second one submits the answer.
-
 ## Tests
 
-With pytest installed (`python-pytest` on Arch, `pip install pytest` in a venv):
+With pytest installed (`python-pytest` on Arch, `.venv/bin/pip install pytest` in a venv). The GTK tests also need Xvfb (`xorg-server-xvfb` on Arch, `xvfb` on Debian and Ubuntu):
 
 ```sh
 python -m pytest
@@ -150,7 +148,7 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
     env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-367 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+389 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
 `python scripts/check_buttons.py` clicks through every control of both versions on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 
