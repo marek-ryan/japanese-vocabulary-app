@@ -717,6 +717,34 @@ def test_length_buttons_and_typed_length(ui):
     assert ui.window.ctx.settings.length == 3
 
 
+def test_start_page_choices_are_kept_on_close(ui):
+    window = ui.window
+    ui.fill(find(window.length_row, Gtk.Text)[0], "7")
+    ui.key("Tab")
+    ui.click_text(window.category_checks[2])
+    ui.key("q", "Control_L")
+    wait_until(lambda: not window.get_visible(), what="the window to close")
+    saved = Settings.from_dict(window.ctx.store.load_settings())
+    assert saved.length == 7
+    assert saved.categories == {1, 2}
+
+
+def test_a_bad_range_on_close_keeps_the_saved_one(ui):
+    window = ui.window
+    ui.click_text(window.mode_checks[Mode.RANGE])
+    ui.fill(window.from_entry, "abc")
+    window.close()
+    saved = Settings.from_dict(window.ctx.store.load_settings())
+    assert saved.mode is Mode.RANGE
+    assert (saved.range_start, saved.range_end) == (1, 10)
+
+
+def test_closing_with_nothing_changed_writes_nothing(ui, data_dir):
+    ui.window.close()
+    pump(0.1)
+    assert not data_dir.exists()
+
+
 @pytest.mark.parametrize("field", ["from_entry", "to_entry"])
 def test_enter_in_a_range_field_starts(ui, field):
     window = ui.window
@@ -914,18 +942,18 @@ def test_kana_only_word_shows_no_repeated_reading(ui):
     assert expected == "それ"
 
 
-def test_another_word_for_the_prompt_and_katakana_are_accepted(ui):
+def test_katakana_is_accepted_and_other_words_are_listed(ui):
     window = ui.window
     words = window.ctx.words
     breakfast = word_id(words, "朝ご飯")
     ui.start_range(breakfast, breakfast)
-    ui.answer("ちょうしょく")
+    ui.answer("アサゴハン")
     values = window.feedback_values
     assert window.feedback_status.get_label() == "Correct"
-    assert values["expected"].get_label() == "朝食 [ちょうしょく]"
-    assert values["also"].get_label() == "朝ご飯 [あさごはん]"
+    assert values["expected"].get_label() == "朝ご飯 [あさごはん]"
+    assert values["also"].get_label() == "朝食 [ちょうしょく]"
     assert values["also"].get_visible()
-    assert values["answer"].get_label() == "ちょうしょく"
+    assert values["answer"].get_label() == "アサゴハン"
     ui.wait_for_page("results")
     ui.click(window.continue_button)
     ui.wait_for_page("start")
@@ -937,11 +965,10 @@ def test_another_word_for_the_prompt_and_katakana_are_accepted(ui):
     ui.wait_for_page("results")
 
 
-def test_known_word_for_a_shared_prompt_hides_the_asked_one(ui):
-    # 誰 is studied, so だれ for どなた is right but どなた comes back, and
-    # its answer is not given away.
+def test_other_word_for_a_shared_prompt_hides_the_asked_one(ui):
+    # だれ for どなた is right, but どなた comes back, and its answer is not
+    # given away.
     window = ui.window
-    window.ctx.store.save_progress(Progress(word_id=89, seen=1, correct=1))
     ui.start_range(721, 721)
     ui.answer("だれ")
     status = window.feedback_status
@@ -1082,6 +1109,42 @@ def test_closing_progress_mid_session_returns_to_the_answer(ui):
     ui.x.type_text("ちがう")
     ui.key("Return")
     assert window.session.answers == 1
+
+
+@pytest.mark.parametrize("close", ["Escape", "close button"])
+def test_enter_after_closing_progress_starts_a_session(ui, close):
+    # The focus went back to the Progress button, where Enter opened
+    # Progress again.
+    window = ui.window
+    ui.click(window.progress_button)
+    dialog = ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    if close == "Escape":
+        ui.key("Escape")
+    else:
+        ui.click(
+            find(dialog, Gtk.Button, lambda b: b.has_css_class("close"))[0],
+        )
+    ui.wait_for_no_dialog()
+    assert has_focus(window.start_button)
+    ui.key("Return")
+    ui.wait_for_page("study")
+    assert ui.dialog() is None
+
+
+def test_enter_after_closing_progress_on_the_results_page(ui):
+    window = ui.window
+    ui.start_range(1, 1)
+    ui.answer(window.session.current.kana)
+    ui.wait_for_page("results")
+    ui.click(window.progress_button)
+    ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+    assert window.get_focus() is None
+    ui.key("Return")
+    pump(0.3)
+    assert ui.page() == "results"
+    assert ui.dialog() is None
 
 
 def test_progress_dialog_with_history(demo_ui):

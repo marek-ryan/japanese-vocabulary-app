@@ -1,5 +1,6 @@
 import os
 import signal
+import socket
 import subprocess
 import sys
 import types
@@ -23,7 +24,7 @@ from seito.app import (
 )
 from seito.chart import build_progress_figure
 from seito.paths import DB_NAME, SOUNDS_DIR, platform_data_dir
-from seito.session import Settings
+from seito.session import InvalidRange, Settings
 from seito.sounds import Sounds
 from seito.store import Mode, SessionRecord, Store, StoreError
 
@@ -146,11 +147,52 @@ def test_qt_needs_a_display_on_linux(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     assert not app.display_available("qt", "linux")
     assert app.display_available("qt", "win32")
-    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
-    assert app.display_available("qt", "linux")
-    monkeypatch.delenv("WAYLAND_DISPLAY")
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    assert app.display_available("qt", "linux")
+    for platform in ("offscreen", "minimal", "xcb;offscreen"):
+        monkeypatch.setenv("QT_QPA_PLATFORM", platform)
+        assert app.display_available("qt", "linux")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="X11 and Wayland")
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"QT_QPA_PLATFORM": "wayland;xcb"},
+        {"QT_QPA_PLATFORM": "xcb"},
+        # A terminal reattached after the desktop session has ended.
+        {"DISPLAY": ":987"},
+        {"QT_QPA_PLATFORM": "xcb", "DISPLAY": ":987"},
+        {"WAYLAND_DISPLAY": "wayland-987"},
+    ],
+)
+def test_qt_display_that_cant_be_reached(monkeypatch, environment):
+    for name in ("QT_QPA_PLATFORM", "DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    assert not app.display_available("qt", "linux")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Unix sockets")
+def test_qt_finds_a_wayland_compositor(monkeypatch, tmp_path):
+    for name in ("QT_QPA_PLATFORM", "DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    path = runtime / "wayland-1"
+    # sun_path holds 107 bytes.
+    if len(os.fsencode(path)) > 107:
+        pytest.skip("the temporary folder is too deep for a socket")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as compositor:
+        compositor.bind(str(path))
+        compositor.listen()
+        assert app.display_available("qt", "linux")
+        monkeypatch.setenv("QT_QPA_PLATFORM", "wayland;xcb")
+        assert app.display_available("qt", "linux")
+        # Asked for X only, which isn't there.
+        monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+        assert not app.display_available("qt", "linux")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="X11 and Wayland")
@@ -248,10 +290,38 @@ def test_ui_gets_a_working_context(fake_ui, tmp_path):
         assert Settings.from_dict(store.load_settings()).range_end == 5
 
 
-def test_seconds_to_midnight(ctx, clock):
-    assert ctx.seconds_to_midnight() == 15 * 3600
+def test_a_bad_range_can_keep_the_saved_one(ctx):
+    with pytest.raises(InvalidRange):
+        ctx.form_settings(Mode.RANGE, 20, [1], "abc", "10")
+    settings = ctx.form_settings(Mode.RANGE, 7, [2], "abc", "10", strict=False)
+    assert settings == Settings(
+        mode=Mode.RANGE, length=7, categories=frozenset({2}),
+    )
+    settings = ctx.form_settings(Mode.RANGE, 7, [2], "3", "9", strict=False)
+    assert (settings.range_start, settings.range_end) == (3, 9)
+
+
+def test_settings_are_remembered_only_when_changed(ctx, data_dir):
+    ctx.remember_settings(Settings())
+    assert not data_dir.exists()
+    changed = Settings(length=7, categories=frozenset({1, 2}))
+    ctx.remember_settings(changed)
+    assert ctx.settings == changed
+    assert Settings.from_dict(ctx.store.load_settings()) == changed
+
+
+def test_next_day_delay_lands_just_past_midnight(ctx, clock):
+    assert ctx.next_day_delay() == 15 * 3600 + 1
     clock.now = datetime(2026, 10, 6, 23, 59, 59, 500000)
-    assert ctx.seconds_to_midnight() == 1
+    assert ctx.next_day_delay() == 2
+
+
+def test_counts_are_stale_on_a_new_day(ctx, clock):
+    today = clock().date()
+    assert not ctx.is_new_day(today)
+    assert ctx.is_new_day(None)
+    clock.advance(days=1)
+    assert ctx.is_new_day(today)
 
 
 def test_each_data_folder_gets_its_own_app_id(tmp_path):

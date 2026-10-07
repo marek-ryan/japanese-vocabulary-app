@@ -7,6 +7,7 @@ window and the progress chart follow light and dark mode.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import signal
@@ -45,6 +46,7 @@ from PySide6.QtGui import (
     QResizeEvent,
     QShortcut,
     QShowEvent,
+    QValidator,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -97,6 +99,8 @@ if TYPE_CHECKING:
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 
     from seito.app import AppContext
+
+log = logging.getLogger(__name__)
 
 CONTENT_WIDTH = 640
 ICON_COLOR = "#e94560"
@@ -627,7 +631,9 @@ class QuietSpinBox(QSpinBox):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    def validate(self, text: str, pos: int) -> object:
+    def validate(
+        self, text: str, pos: int,
+    ) -> tuple[QValidator.State, str, int]:
         return super().validate(unicodedata.normalize("NFKC", text), pos)
 
     def valueFromText(self, text: str) -> int:
@@ -748,7 +754,7 @@ class StartPage(QWidget):
 
         row = clamp(column)
         row.setContentsMargins(16, 0, 16, 0)
-        self.scroll = scroll = scroll_area(row)
+        self.scroller = scroller = scroll_area(row)
 
         self.progress_button = make_button("Progress")
         self.start_button = make_button("Start", primary=True)
@@ -766,7 +772,7 @@ class StartPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(scroll, 1)
+        layout.addWidget(scroller, 1)
         layout.addLayout(bar)
 
         self.mode_buttons[settings.mode].setChecked(True)
@@ -828,8 +834,12 @@ class StartPage(QWidget):
                 )
         self._update_mode()
 
-    def settings(self) -> Settings:
-        """The form as Settings. Raises InvalidRange for a bad range."""
+    def settings(self, *, strict: bool = True) -> Settings:
+        """The form as Settings.
+
+        Raises InvalidRange for a bad range, or with `strict` off keeps the
+        saved range.
+        """
         return self._ctx.form_settings(
             self.mode,
             self.length_spin.value(),
@@ -839,6 +849,7 @@ class StartPage(QWidget):
             ),
             self.from_edit.text(),
             self.to_edit.text(),
+            strict=strict,
         )
 
 
@@ -911,10 +922,10 @@ class StudyPage(QWidget):
         details.setHorizontalSpacing(14)
         details.setVerticalSpacing(6)
         self.feedback_captions: dict[str, QLabel] = {}
-        for row, (key, caption) in enumerate(labels.FEEDBACK_ROWS):
+        for index, (key, caption) in enumerate(labels.FEEDBACK_ROWS):
             name = make_label(caption, "muted")
-            details.addWidget(name, row, 0, Qt.AlignmentFlag.AlignVCenter)
-            details.addWidget(self.feedback_values[key], row, 1)
+            details.addWidget(name, index, 0, Qt.AlignmentFlag.AlignVCenter)
+            details.addWidget(self.feedback_values[key], index, 1)
             self.feedback_captions[key] = name
         details.setColumnStretch(1, 1)
         feedback_layout = QVBoxLayout()
@@ -1353,7 +1364,7 @@ class MainWindow(QMainWindow):
             event.type() == QEvent.Type.ActivationChange
             and self.isActiveWindow()
             and self.stack.currentWidget() is self.start_page
-            and self._counts_day != self.ctx.today()
+            and self.ctx.is_new_day(self._counts_day)
         ):
             # Open since yesterday: today's reviews and new words differ.
             self.refresh_start()
@@ -1370,6 +1381,12 @@ class MainWindow(QMainWindow):
         for window in (self.progress_dialog, self.message):
             if window is not None:
                 window.close()
+        # The start page's choices are kept for next time. There is no
+        # window left to show an error in.
+        try:
+            self.ctx.remember_settings(self.start_page.settings(strict=False))
+        except StoreError as error:
+            log.warning("The settings were not saved: %s", error)
         self._reporter.uninstall()
         super().closeEvent(event)
 
@@ -1388,13 +1405,8 @@ class MainWindow(QMainWindow):
                 self._pending_error = error
 
     def _wake_at_midnight(self) -> None:
-        """Read the counts again when the day ends, if Start still shows.
-
-        A timer may not count the time the computer sleeps, so the window
-        becoming active again is checked as well.
-        """
-        # A second late, so the clock is surely in the new day.
-        self._midnight.start((self.ctx.seconds_to_midnight() + 1) * 1000)
+        """Read the counts again when the day ends, if Start still shows."""
+        self._midnight.start(self.ctx.next_day_delay() * 1000)
 
     def _day_ended(self) -> None:
         if self.stack.currentWidget() is self.start_page:
@@ -1461,6 +1473,13 @@ class MainWindow(QMainWindow):
 
     def _progress_closed(self) -> None:
         self.progress_dialog = None
+        # The focus would go back to the Progress button, where Enter only
+        # opens Progress again.
+        page = self.stack.currentWidget()
+        if page is self.start_page:
+            self.start_page.start_button.setFocus()
+        elif page is self.results_page:
+            self.results_page.setFocus()
 
     # Messages
 

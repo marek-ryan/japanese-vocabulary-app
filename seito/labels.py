@@ -206,8 +206,8 @@ def results_text(summary: SessionSummary) -> tuple[str, str]:
 def answer_state(result: AnswerResult) -> str:
     """How an answer went: "correct", "wrong" or "again".
 
-    "again" is a right answer that spelled another word already known, so
-    the asked word comes back.
+    "again" is a right answer that spelled another word with the same
+    prompt, so the asked word comes back.
     """
     if result.borrowed:
         return "again"
@@ -229,13 +229,12 @@ def feedback_words(
 ) -> tuple[Word | None, list[str]]:
     """The answer to show for `result`, and the others that also fit.
 
-    A right answer may spell another word with the same prompt, and that
-    word is the one shown. When it was already known, nothing is shown:
-    the asked word comes back, and the next try is graded.
+    An answer that spelled another word with the same prompt shows
+    nothing: the asked word comes back, and the next try is graded.
     """
     if result.borrowed:
         return None, []
-    shown = result.matched or result.word
+    shown = result.word
     others: list[str] = []
     for word in words.same_prompt(result.word):
         if word.display != shown.display and word.display not in others:

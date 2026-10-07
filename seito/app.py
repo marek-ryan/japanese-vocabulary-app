@@ -7,15 +7,17 @@ where `ctx` is the AppContext below and the return value is the exit code.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import importlib
 import logging
 import math
 import os
 import random
+import socket
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -27,6 +29,7 @@ from seito.paths import platform_data_dir, resolve_data_dir
 from seito.session import (
     AnswerResult,
     Clock,
+    InvalidRange,
     Overview,
     Session,
     SessionError,
@@ -86,11 +89,22 @@ class AppContext:
     def today(self) -> date:
         return self.clock().date()
 
-    def seconds_to_midnight(self) -> int:
-        """Whole seconds until the next day starts, rounded up."""
+    def next_day_delay(self) -> int:
+        """Whole seconds a timer waits to be sure the next day has begun.
+
+        Rounded up, plus a second, so the clock is surely in the new day.
+        """
         now = self.clock()
         midnight = datetime.combine(now.date() + timedelta(days=1), time())
-        return math.ceil((midnight - now).total_seconds())
+        return math.ceil((midnight - now).total_seconds()) + 1
+
+    def is_new_day(self, since: date | None) -> bool:
+        """True when counts read on `since` are out of date.
+
+        A timer may not count the time the computer sleeps, so the UIs ask
+        this as well when their window becomes active.
+        """
+        return since != self.today()
 
     def overview(self, settings: Settings | None = None) -> Overview:
         """Counts for the start screen, using the given or saved settings."""
@@ -105,11 +119,13 @@ class AppContext:
         categories: Iterable[int],
         start_text: str,
         end_text: str,
+        *,
+        strict: bool = True,
     ) -> Settings:
         """The start page's choices, on top of the saved settings.
 
         The From and To fields are only read for a range drill. Raises
-        InvalidRange.
+        InvalidRange, or with `strict` off keeps the saved range instead.
         """
         settings = replace(
             self.settings,
@@ -118,9 +134,24 @@ class AppContext:
             categories=frozenset(categories),
         )
         if mode is Mode.RANGE:
-            start, end = parse_range(start_text, end_text, self.words)
-            settings = replace(settings, range_start=start, range_end=end)
+            try:
+                start, end = parse_range(start_text, end_text, self.words)
+            except InvalidRange:
+                if strict:
+                    raise
+            else:
+                settings = replace(settings, range_start=start, range_end=end)
         return settings
+
+    def remember_settings(self, settings: Settings) -> None:
+        """Save choices made without starting a session, as on closing.
+
+        Nothing is written when nothing changed, so a launch that changes
+        nothing doesn't make the data folder. Raises StoreError.
+        """
+        if settings != self.settings:
+            self.store.save_settings(settings.to_dict())
+            self.settings = settings
 
     def start_session(self, settings: Settings) -> Session:
         """Start a session and remember the settings for next time.
@@ -248,10 +279,72 @@ def display_available(ui_name: str, platform: str = sys.platform) -> bool:
         # on import, init_check() returns True with or without a display.
         Gtk.init_check()
         return Gdk.Display.get_default() is not None
-    return any(
-        os.environ.get(name)
-        for name in ("QT_QPA_PLATFORM", "DISPLAY", "WAYLAND_DISPLAY")
-    )
+    return _qt_display_available(os.environ)
+
+
+def _qt_display_available(environ: Mapping[str, str]) -> bool:
+    """Whether Qt can reach a display, not just whether one is named.
+
+    A terminal reattached after the desktop session ended still has
+    DISPLAY set, and Qt aborts on a display it can't open.
+    """
+    requested = [
+        entry.split(":")[0].strip()
+        for entry in environ.get("QT_QPA_PLATFORM", "").split(";")
+        if entry.strip()
+    ]
+    # offscreen, minimal, vnc, eglfs and the like need no desktop.
+    if any(
+        name != "xcb" and not name.startswith("wayland") for name in requested
+    ):
+        return True
+    wanted = requested or ["wayland", "xcb"]
+    if any(name.startswith("wayland") for name in wanted) and (
+        _wayland_reachable(environ)
+    ):
+        return True
+    return "xcb" in wanted and _x11_reachable(environ)
+
+
+def _wayland_reachable(environ: Mapping[str, str]) -> bool:
+    name = environ.get("WAYLAND_DISPLAY")
+    if not name:
+        return False
+    path = Path(name)
+    if not path.is_absolute():
+        runtime = environ.get("XDG_RUNTIME_DIR")
+        if not runtime:
+            return False
+        path = Path(runtime) / name
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(2)
+            probe.connect(str(path))
+    except OSError:
+        return False
+    return True
+
+
+def _x11_reachable(environ: Mapping[str, str]) -> bool:
+    """Open and close a connection to the X server in DISPLAY.
+
+    Qt's xcb plugin links libX11, so it is there whenever Qt could use X.
+    """
+    name = environ.get("DISPLAY")
+    if not name:
+        return False
+    try:
+        xlib = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return False
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XOpenDisplay.restype = ctypes.c_void_p
+    xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    connection = xlib.XOpenDisplay(name.encode())
+    if not connection:
+        return False
+    xlib.XCloseDisplay(connection)
+    return True
 
 
 def choose_ui(requested: str | None, platform: str = sys.platform) -> str:
@@ -349,27 +442,31 @@ def seed_demo(
         5: Settings(mode=Mode.RANGE, range_start=31, range_end=50),
     }
     stopped_early_on = 9
-    for back in range(days, 0, -1):
-        if back not in drills and rng.random() < 0.25:
-            continue
-        start = datetime.combine(today - timedelta(days=back), time(19, 0))
-        clock = _DemoClock(start + timedelta(minutes=rng.randint(0, 150)), rng)
-        plans = [daily, drills[back]] if back in drills else [daily]
-        for plan in plans:
-            try:
-                session = start_session(
-                    words, store, plan, clock=clock, rng=rng,
-                )
-            except SessionError:
+    # One commit for the lot: one per answer takes seconds on a real disk.
+    with store.transaction():
+        for back in range(days, 0, -1):
+            if back not in drills and rng.random() < 0.25:
                 continue
-            asked: set[int] = set()
-            while (word := session.current) is not None:
-                if back == stopped_early_on and session.answers >= 6:
-                    session.stop()
-                    break
-                _demo_answer(session, word, word.id in asked, rng)
-                asked.add(word.id)
-            clock.now += timedelta(minutes=rng.randint(5, 40))
+            start = datetime.combine(today - timedelta(days=back), time(19))
+            clock = _DemoClock(
+                start + timedelta(minutes=rng.randint(0, 150)), rng,
+            )
+            plans = [daily, drills[back]] if back in drills else [daily]
+            for plan in plans:
+                try:
+                    session = start_session(
+                        words, store, plan, clock=clock, rng=rng,
+                    )
+                except SessionError:
+                    continue
+                asked: set[int] = set()
+                while (word := session.current) is not None:
+                    if back == stopped_early_on and session.answers >= 6:
+                        session.stop()
+                        break
+                    _demo_answer(session, word, word.id in asked, rng)
+                    asked.add(word.id)
+                clock.now += timedelta(minutes=rng.randint(5, 40))
 
 
 # ----------------------------------------------------------------------

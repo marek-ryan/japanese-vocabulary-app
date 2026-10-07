@@ -7,10 +7,9 @@ never pushes a word's schedule ahead. A difficult-words drill still counts
 the first answer to each of its other words towards that word's accuracy,
 so practice there can take a word off the difficult list.
 
-When two words share an English prompt, either one is right. Once the
-other word has been studied, in an earlier session or this one, typing it
-moves nothing and the asked word comes back, so each word is learned by
-typing it.
+When two words share an English prompt, either one is right. Typing the
+other word moves nothing, though, and the asked word comes back until its
+own spelling is typed, so each word is learned by typing it.
 """
 
 from __future__ import annotations
@@ -230,11 +229,10 @@ def parse_range(
 class AnswerResult:
     """What one submitted answer did.
 
-    `matched` is the word the answer spelled. It differs from `word` when
-    another word shares the English prompt. `borrowed` means that word is
-    already known, so the answer changed nothing and `word` comes back.
-    Its answer must not be shown then, as the next try is graded as the
-    first.
+    `matched` is the word the answer spelled. `borrowed` means it is
+    another word with the same English prompt: the answer is right but
+    changed nothing, and `word` comes back. Its answer must not be shown
+    then, as the next try is graded as the first.
     """
 
     word: Word
@@ -274,7 +272,6 @@ class Session:
 
     `gradable` words have their schedule updated on the first attempt.
     `practised` words only have that attempt counted towards their accuracy.
-    `studied` holds the words that had progress when the session started.
     """
 
     def __init__(
@@ -288,7 +285,6 @@ class Session:
         new_count: int,
         review_count: int,
         practised: frozenset[int] = frozenset(),
-        studied: frozenset[int] = frozenset(),
         clock: Clock = datetime.now,
     ) -> None:
         self.words = words
@@ -296,7 +292,6 @@ class Session:
         self.settings = settings
         self.gradable = gradable
         self.practised = practised
-        self.studied = studied
         self.new_count = new_count
         self.review_count = review_count
         self.total = len(queue)
@@ -305,8 +300,6 @@ class Session:
         self._queue = list(queue)
         self._asked: set[int] = set()
         self._attempted: set[int] = set()
-        self._credited: set[int] = set()
-        self._recorded: set[int] = set()
         self._answers = 0
         self._mistakes = 0
         self._done = 0
@@ -359,19 +352,10 @@ class Session:
         matched = self.words.match(word, text)
         correct = matched is not None
         first_attempt = word.id not in self._attempted
-        # おんな typed for 妻 shows that 女 is known, not 妻, once 女 has been
-        # studied, typed or graded earlier in this session. It is right, but
-        # 妻 comes back and is graded on its own spelling: otherwise it would
-        # never be learned, or be mastered without ever being typed.
-        borrowed = (
-            matched is not None
-            and matched.id != word.id
-            and (
-                matched.id in self._credited
-                or matched.id in self._recorded
-                or matched.id in self.studied
-            )
-        )
+        # おんな typed for 妻 shows that 女 is known, not 妻. It is right, but
+        # 妻 comes back and is graded on its own spelling: otherwise it could
+        # be mastered without ever being typed.
+        borrowed = matched is not None and matched.id != word.id
         recorded = first_attempt and not borrowed
         graded = recorded and word.id in self.gradable
         if graded or (recorded and word.id in self.practised):
@@ -383,7 +367,6 @@ class Session:
                     review(current, correct, self._clock()) if graded
                     else practise(current, correct)
                 )
-            self._recorded.add(word.id)
 
         self._queue.pop(0)
         self._asked.add(word.id)
@@ -393,7 +376,6 @@ class Session:
         elif matched is not None:
             self._attempted.add(word.id)
             self._done += 1
-            self._credited.add(matched.id)
             if first_attempt:
                 self._first_try += 1
         else:
@@ -514,8 +496,8 @@ def _plan_srs(
     """Due reviews first, then new words in frequency order.
 
     Words that share an English prompt, such as 女 and 妻 ("woman"), never
-    share a session: one answer fits both, so the second would be credited
-    without being typed. The later one waits for the next session.
+    share a session, so one prompt doesn't stand for two answers at once.
+    The later one waits for the next session.
     """
     due = sorted(
         (item for item in progress.values() if item.is_due(today)),
@@ -646,6 +628,5 @@ def start_session(
         new_count=new_count,
         review_count=review_count,
         practised=practised,
-        studied=frozenset(progress),
         clock=clock,
     )

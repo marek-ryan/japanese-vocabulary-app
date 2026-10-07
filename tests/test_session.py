@@ -255,21 +255,39 @@ def test_katakana_typed_for_hiragana(words, store, clock):
     assert session.submit("イク").correct
 
 
-def test_shared_prompt_reports_the_matched_word(words, store, clock):
+def test_partner_spelling_is_right_but_the_asked_word_comes_back(
+    words, store, clock,
+):
+    # 女 and 妻 both mean "woman". つま shows that 妻 is known, not 女, so
+    # nothing is saved and 女 is asked again until おんな is typed.
     settings = Settings(mode=Mode.RANGE, range_start=395, range_end=395)
     session = begin(words, store, clock, settings)
     result = session.submit("つま")
-    assert result.correct and result.graded and not result.borrowed
+    assert result.correct and result.borrowed and not result.graded
     assert result.word.japanese == "女"
     assert result.matched.japanese == "妻"
-    assert result.finished
+    assert not result.finished
+    assert store.all_progress() == {}
+    assert session.current.japanese == "女"
+    assert labels.answer_state(result) == "again"
+    assert labels.verdict(result) == (
+        "Right, that is 妻. Another word fits too and comes back."
+    )
+    assert labels.feedback_words(words, result) == (None, [])
+
+    last = session.submit("おんな")
+    assert last.graded and last.first_attempt and last.finished
+    assert set(store.all_progress()) == {395}
+    summary = session.summary
+    assert (summary.words, summary.answers, summary.mistakes) == (1, 2, 0)
+    assert summary.first_try == 1
 
 
 def test_sibling_already_credited_brings_the_other_word_back(
     words, store, clock,
 ):
-    # 女 and 妻 both mean "woman". Once おんな has been typed for 女, it
-    # only shows that 女 is known, so 妻 comes back until つま is typed.
+    # おんな grades 女. Typed again for 妻, it only shows that 女 is known,
+    # so 妻 comes back until つま is typed.
     settings = Settings(mode=Mode.RANGE, range_start=395, range_end=396)
     session = next(
         session for seed in range(20)
@@ -298,12 +316,11 @@ def test_sibling_already_credited_brings_the_other_word_back(
     assert summary.first_try == 2
 
 
-def test_sibling_graded_earlier_in_the_session_brings_the_other_word_back(
+def test_neither_word_is_scheduled_on_the_other_spelling(
     words, store, clock,
 ):
-    # おんな typed for 妻 grades 妻. つま typed for 女 after that shows that
-    # 妻 is known, not 女, so neither word is scheduled on the other's
-    # spelling alone.
+    # おんな typed for 妻 and then つま typed for 女 are both right, but
+    # each word is only scheduled once its own spelling is typed.
     settings = Settings(mode=Mode.RANGE, range_start=395, range_end=396)
     session = next(
         session for seed in range(20)
@@ -311,17 +328,39 @@ def test_sibling_graded_earlier_in_the_session_brings_the_other_word_back(
         == 396
     )
     first = session.submit("おんな")
-    assert first.graded and first.matched.id == 395 and not first.borrowed
-    assert set(store.all_progress()) == {396}
-
-    again = session.submit("つま")
-    assert again.word.id == 395 and again.borrowed and not again.graded
-    assert set(store.all_progress()) == {396}
+    assert first.correct and first.borrowed and not first.graded
+    assert first.matched.id == 395
     assert session.current.id == 395
 
+    again = session.submit("つま")
+    assert again.correct and again.borrowed and not again.graded
+    assert store.all_progress() == {}
+    assert session.current.id == 396
+
+    assert session.submit("つま").graded
     last = session.submit("おんな")
     assert last.graded and last.first_attempt and last.finished
     assert set(store.all_progress()) == {395, 396}
+    summary = session.summary
+    assert (summary.answers, summary.mistakes, summary.first_try) == (4, 0, 2)
+
+
+def test_review_needs_its_own_spelling_with_the_other_word_unstudied(
+    words, store, clock,
+):
+    # 誰 was never studied. だれ still doesn't count for どなた, which could
+    # otherwise reach mastered without ever being typed.
+    settings = Settings(mode=Mode.RANGE, range_start=721, range_end=721)
+    drill = begin(words, store, clock, settings)
+    assert drill.submit("だれ").borrowed
+    assert drill.submit("どなた").graded
+    clock.advance(days=1)
+    review = begin(words, store, clock, Settings(categories=frozenset()))
+    assert review.current.id == 721
+    result = review.submit("だれ")
+    assert result.correct and result.borrowed and not result.graded
+    assert store.get_progress(721).reps == 1
+    assert store.get_progress(89) is None
 
 
 def test_sibling_studied_before_brings_the_other_word_back(

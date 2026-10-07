@@ -341,6 +341,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         self._show_page("start")
         self.start_button.grab_focus()
         self.connect("notify::is-active", self.on_active_changed)
+        self.connect("close-request", self.on_close_request)
         # Not "destroy": the pending timer keeps the window alive, so that
         # would never come.
         self.connect("unrealize", self.on_unrealize)
@@ -604,8 +605,12 @@ class SeitoWindow(Adw.ApplicationWindow):
             mode, self.overview, self.ctx.settings.new_per_day,
         ))
 
-    def settings_from_controls(self) -> Settings:
-        """The start page's choices. Raises InvalidRange for bad ranks."""
+    def settings_from_controls(self, *, strict: bool = True) -> Settings:
+        """The start page's choices.
+
+        Raises InvalidRange for bad ranks, or with `strict` off keeps the
+        saved range.
+        """
         self.length_row.update()
         return self.ctx.form_settings(
             self.selected_mode(),
@@ -616,6 +621,7 @@ class SeitoWindow(Adw.ApplicationWindow):
             ),
             self.from_entry.get_text(),
             self.to_entry.get_text(),
+            strict=strict,
         )
 
     @guarded
@@ -650,16 +656,11 @@ class SeitoWindow(Adw.ApplicationWindow):
         self._update_mode_rows()
 
     def _wake_at_midnight(self) -> None:
-        """Read the counts again when the day ends, if Start still shows.
-
-        A timer may not count the time the computer sleeps, so the window
-        becoming active again is checked as well.
-        """
+        """Read the counts again when the day ends, if Start still shows."""
         if self._midnight_timer:
             GLib.source_remove(self._midnight_timer)
-        # A second late, so the clock is surely in the new day.
         self._midnight_timer = GLib.timeout_add_seconds(
-            self.ctx.seconds_to_midnight() + 1, self.on_midnight,
+            self.ctx.next_day_delay(), self.on_midnight,
         )
 
     @guarded
@@ -675,9 +676,22 @@ class SeitoWindow(Adw.ApplicationWindow):
         if (
             self.is_active()
             and self.stack.get_visible_child_name() == "start"
-            and self._counts_day != self.ctx.today()
+            and self.ctx.is_new_day(self._counts_day)
         ):
             self.refresh_start()
+
+    def on_close_request(self, _window: Gtk.Window) -> bool:
+        """Keep the start page's choices for next time, then close.
+
+        Not guarded: an error dialog can't be shown on a closing window.
+        """
+        try:
+            self.ctx.remember_settings(
+                self.settings_from_controls(strict=False),
+            )
+        except StoreError as error:
+            log.warning("The settings were not saved: %s", error)
+        return False
 
     def on_unrealize(self, _window: Gtk.Window) -> None:
         if self._midnight_timer:
@@ -692,10 +706,11 @@ class SeitoWindow(Adw.ApplicationWindow):
     def on_length_changed(self, row: Adw.SpinRow) -> None:
         # The row's input signal can't hand a value back to GTK from
         # Python, and with IF_VALID the row would put the old length back
-        # for 500.
+        # for 500. The text is replaced once the keystroke is done: GTK
+        # refuses a new text in the middle of one.
         text = unicodedata.normalize("NFKC", row.get_text()).strip()
         if text.isascii() and text.isdigit() and int(text) > MAX_LENGTH:
-            row.set_text(str(MAX_LENGTH))
+            GLib.idle_add(row.set_text, str(MAX_LENGTH))
 
     @guarded
     def on_start_clicked(self, _widget: Gtk.Widget) -> None:
@@ -837,8 +852,22 @@ class SeitoWindow(Adw.ApplicationWindow):
         if self.get_visible_dialog() is not None:
             return
         dialog = ProgressDialog(self)
-        dialog.connect("closed", self.on_dialog_closed)
+        dialog.connect("closed", self.on_progress_closed)
         dialog.present(self)
+
+    def on_progress_closed(self, _dialog: Adw.Dialog) -> None:
+        """Put the focus back where the page has it when it opens.
+
+        libadwaita returns it to the Progress button, where Enter would
+        only open Progress again.
+        """
+        page = self.stack.get_visible_child_name()
+        if page == "start":
+            self.start_button.grab_focus()
+        elif page == "results":
+            self.set_focus(None)
+        else:
+            self.answer_entry.grab_focus()
 
     def on_dialog_closed(self, _dialog: Adw.Dialog, *_args: Any) -> None:
         """Hand the focus back to the answer field during a session."""

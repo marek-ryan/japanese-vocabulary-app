@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from seito import labels, ui_qt
 from seito.paths import DB_NAME
+from seito.session import Settings
 from seito.srs import Progress
 from seito.store import Mode, Store, StoreError
 
@@ -591,24 +592,23 @@ def test_kana_only_word_shows_one_reading(window, words):
     assert "[" not in label
 
 
-def test_shared_prompt_accepts_the_other_word(window, words):
+def test_shared_prompt_lists_the_other_word(window, words):
     asked = words.get(89)
     other = words.get(721)
     assert asked.english == other.english
     start_range(window, asked.id, asked.id)
-    answer(window, other.kana)
+    answer(window, asked.kana)
     page = window.study_page
     assert page.verdict_label.text() == "Correct"
-    assert page.expected_label.text() == other.display
+    assert page.expected_label.text() == asked.display
     assert page.also_label.isVisibleTo(page)
     assert page.feedback_captions["also"].isVisibleTo(page)
-    assert page.also_label.text() == asked.display
+    assert page.also_label.text() == other.display
 
 
-def test_known_word_for_a_shared_prompt_hides_the_asked_one(window, ctx):
-    # 誰 is studied, so だれ for どなた is right but どなた comes back, and
-    # its answer is not given away.
-    ctx.store.save_progress(Progress(word_id=89, seen=1, correct=1))
+def test_other_word_for_a_shared_prompt_hides_the_asked_one(window):
+    # だれ for どなた is right, but どなた comes back, and its answer is not
+    # given away.
     start_range(window, 721, 721)
     answer(window, "だれ")
     page = window.study_page
@@ -675,6 +675,65 @@ def test_enter_presses_only_what_has_the_focus(window):
     assert page.start_button.hasFocus()
 
 
+@pytest.mark.parametrize("close", ["escape", "button"])
+def test_enter_after_closing_progress_starts_a_session(window, close):
+    # The focus went back to the Progress button, where Enter opened
+    # Progress again.
+    page = window.start_page
+    click(page.progress_button)
+    dialog = window.progress_dialog
+    if close == "escape":
+        press(dialog, Qt.Key.Key_Escape)
+    else:
+        click(dialog.close_button)
+    assert window.progress_dialog is None
+    # The window's focus widget: offscreen, closing a dialog doesn't make
+    # the window active again.
+    assert window.focusWidget() is page.start_button
+    press(window.focusWidget(), Qt.Key.Key_Return)
+    assert window.stack.currentWidget() is window.study_page
+    assert window.progress_dialog is None
+
+
+def test_enter_after_closing_progress_on_the_results_page(window):
+    start_range(window, 1, 1)
+    answer_all(window)
+    results = window.results_page
+    click(results.progress_button)
+    press(window.progress_dialog, Qt.Key.Key_Escape)
+    assert window.progress_dialog is None
+    assert window.focusWidget() is results
+    press(window.focusWidget(), Qt.Key.Key_Return)
+    assert window.stack.currentWidget() is results
+    assert window.progress_dialog is None
+
+
+def test_start_page_choices_are_kept_on_close(window, ctx):
+    page = window.start_page
+    type_into(page.length_spin, "7")
+    click_text(page.category_boxes[2])
+    shortcut(window, "Ctrl+Q")
+    assert not window.isVisible()
+    saved = Settings.from_dict(ctx.store.load_settings())
+    assert saved.length == 7
+    assert saved.categories == {1, 2}
+
+
+def test_a_bad_range_on_close_keeps_the_saved_one(window, ctx):
+    page = window.start_page
+    click_text(page.mode_buttons[Mode.RANGE])
+    type_into(page.from_edit, "abc")
+    window.close()
+    saved = Settings.from_dict(ctx.store.load_settings())
+    assert saved.mode is Mode.RANGE
+    assert (saved.range_start, saved.range_end) == (1, 10)
+
+
+def test_closing_with_nothing_changed_writes_nothing(window, data_dir):
+    window.close()
+    assert not data_dir.exists()
+
+
 def test_tab_skips_the_scroll_area(window):
     page = window.start_page
     page.start_button.setFocus()
@@ -682,7 +741,7 @@ def test_tab_skips_the_scroll_area(window):
     for _ in range(12):
         press(window.focusWidget(), Qt.Key.Key_Tab)
         stops.append(window.focusWidget())
-    assert page.scroll not in stops
+    assert page.scroller not in stops
     assert page.mode_buttons[Mode.SRS] in stops
     assert page.length_spin in stops or page.length_spin.lineEdit() in stops
 
@@ -886,7 +945,7 @@ def test_answer_field_stays_put(qapp, window, words):
     tops = {field_top(window)}
     answer(window, "ちがう")
     tops.add(field_top(window))
-    answer(window, words.get(721).kana)
+    answer(window, sister.kana)
     tops.add(field_top(window))
     assert window.stack.currentWidget() is window.results_page
     click(window.results_page.continue_button)
@@ -915,8 +974,9 @@ def test_start_page_fits_a_narrow_window(qapp, demo_window):
     demo_window.resize(360, 640)
     qapp.processEvents()
     page = demo_window.start_page
-    content = page.scroll.widget()
-    assert content.minimumSizeHint().width() <= page.scroll.viewport().width()
+    scroller = page.scroller
+    content = scroller.widget()
+    assert content.minimumSizeHint().width() <= scroller.viewport().width()
     for tile in page.stats.values():
         assert tile.width() >= tile.minimumSizeHint().width()
 
