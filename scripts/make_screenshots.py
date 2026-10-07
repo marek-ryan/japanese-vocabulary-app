@@ -51,7 +51,6 @@ UIS = ("gtk", "qt")
 THEMES = ("light", "dark")
 README_IMAGES = (
     "gtk-light-session.gif",
-    "gtk-light-start.png",
     "gtk-dark-progress.png",
     "qt-light-wrong.png",
 )
@@ -62,6 +61,11 @@ SESSION_SEED = 1
 SHOT_TIME = datetime(2026, 10, 6, 19, 30)
 SETTLE_MS = 450
 TYPING_MS = 160
+# Long enough to read the whole answer before it is submitted.
+TYPED_MS = 600
+# The Qt window opens tall enough for the start page. A session needs less,
+# and the README shot would be a third empty.
+QT_STUDY_SIZE = (720, 560)
 # Qt on a bare X server has no dark theme to follow, so dark mode gets a
 # palette close to what a dark desktop theme hands Qt.
 DARK_PALETTE = {
@@ -144,7 +148,7 @@ class Recorder:
         sheet = Image.new("RGB", (width, height * len(self.frames)))
         for index, (image, _) in enumerate(self.frames):
             sheet.paste(image, (0, height * index))
-        palette = sheet.quantize(colors=128, method=Image.Quantize.MEDIANCUT)
+        palette = sheet.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
         images = [
             image.quantize(palette=palette, dither=Image.Dither.NONE)
             for image, _ in self.frames
@@ -220,7 +224,8 @@ def scenario(driver: Driver, record: Recorder) -> Iterator[int]:
         for end in range(1, len(text) + 1):
             driver.type(text[:end])
             yield TYPING_MS
-            record.frame(driver.capture(), TYPING_MS)
+            hold = TYPED_MS if end == len(text) else TYPING_MS
+            record.frame(driver.capture(), hold)
 
     yield SETTLE_MS
     shoot("start", 1800)
@@ -428,7 +433,9 @@ class QtDriver(Driver):
         return Image.open(io.BytesIO(bytes(buffer.data())))
 
     def start(self) -> None:
-        self.window.start_page.start_button.click()
+        window = self.window
+        window.resize(*QT_STUDY_SIZE)
+        window.start_page.start_button.click()
 
     def type(self, text: str) -> None:
         self.window.study_page.answer_edit.setText(text)
@@ -496,6 +503,9 @@ def take(ui: str, theme: str, out: Path, keep: Collection[str] | None) -> int:
         )
     if status or not drivers or drivers[0].failed:
         return status or 1
+    if not record.frames:
+        print(f"{ui} {theme}: the window never came up", file=sys.stderr)
+        return 1
     record.write_gif()
     return 0
 
@@ -539,6 +549,11 @@ def main() -> int:
     os.environ.pop("WAYLAND_DISPLAY", None)
     os.environ["GDK_BACKEND"] = "x11"
     os.environ["QT_QPA_PLATFORM"] = "xcb"
+    # Off the desktop's message bus: a demo window already open there would
+    # be handed the run, and nothing would be saved.
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = (
+        "unix:path=/nonexistent/seito-screenshots"
+    )
     if not os.environ.get("DISPLAY"):
         parser.error("needs an X display, for example from xvfb-run")
     if on_wayland_desktop():
