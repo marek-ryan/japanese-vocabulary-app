@@ -4,13 +4,19 @@ import subprocess
 import sys
 from contextlib import closing
 from datetime import date, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
 from seito.paths import DB_NAME, platform_data_dir, resolve_data_dir
 from seito.srs import Progress
-from seito.store import Mode, SessionRecord, Store, StoreError
+from seito.store import (
+    Mode,
+    SessionRecord,
+    Store,
+    StoreError,
+    read_only_uri,
+)
 
 FINISHED = datetime(2026, 10, 6, 20, 15, 0)
 
@@ -21,7 +27,6 @@ def test_reads_never_create_anything(store, data_dir):
     assert store.sessions() == []
     assert store.get_meta("imported_from") is None
     assert store.load_settings() == {}
-    assert not store.exists
     assert not data_dir.exists()
 
 
@@ -158,6 +163,84 @@ def test_transaction_commits(store):
         store.save_progress(Progress(word_id=1))
         store.save_progress(Progress(word_id=2))
     assert set(store.all_progress()) == {1, 2}
+
+
+def test_full_disk_is_reported_and_nothing_lands(store):
+    store.save_progress(Progress(word_id=1))
+    conn = store._writer()
+    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    conn.execute(f"PRAGMA max_page_count = {pages + 1}")
+    record = SessionRecord(
+        finished=FINISHED, mode=Mode.SRS, words=1, answers=1, mistakes=0,
+    )
+    # SQLite rolls back by itself here, and a second ROLLBACK would fail.
+    with pytest.raises(StoreError, match="full"), store.transaction():
+        for _ in range(3000):
+            store.add_session(record)
+    assert store.sessions() == []
+    store.close()
+    store.save_progress(Progress(word_id=2))
+    assert set(store.all_progress()) == {1, 2}
+
+
+def test_failed_commit_leaves_no_transaction_open(store, data_dir):
+    store.save_progress(Progress(word_id=1))
+    store._writer().execute("PRAGMA busy_timeout = 100")
+    path = data_dir / DB_NAME
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        # A read in progress elsewhere keeps the COMMIT from going through.
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM progress").fetchone()
+        with pytest.raises(StoreError, match="locked"), store.transaction():
+            store.save_progress(Progress(word_id=2))
+        reader.execute("COMMIT")
+    store.save_progress(Progress(word_id=3))
+    store.close()
+    with Store(data_dir) as again:
+        assert set(again.all_progress()) == {1, 3}
+
+
+def test_two_windows_creating_one_file(data_dir, monkeypatch):
+    first, second = Store(data_dir), Store(data_dir)
+    # The second looked before the first had made the file.
+    monkeypatch.setattr(second, "_schema_version", lambda: None)
+    first.save_progress(Progress(word_id=1))
+    second.save_progress(Progress(word_id=2))
+    first.close()
+    second.close()
+    with Store(data_dir) as store:
+        assert set(store.all_progress()) == {1, 2}
+        assert store.get_meta("schema_version") == "1"
+
+
+@pytest.mark.parametrize(
+    ("path", "uri"),
+    [
+        (
+            PurePosixPath("/home/a b/50%#1/seito.db"),
+            "file:///home/a%20b/50%25%231/seito.db?mode=ro",
+        ),
+        (
+            PureWindowsPath(r"C:\Users\a b\seito.db"),
+            "file:///C:/Users/a%20b/seito.db?mode=ro",
+        ),
+        (
+            PureWindowsPath(r"\\nas\home\seito\seito.db"),
+            "file:////nas/home/seito/seito.db?mode=ro",
+        ),
+    ],
+)
+def test_read_only_uri(path, uri):
+    assert read_only_uri(path) == uri
+
+
+def test_folder_name_with_uri_characters(tmp_path):
+    folder = tmp_path / "a b#1%"
+    with Store(folder) as store:
+        store.save_progress(Progress(word_id=1, seen=1))
+    # Opening an existing file checks it through a read-only URI.
+    with Store(folder) as store:
+        assert store.get_progress(1).seen == 1
 
 
 def digest(path: Path) -> str:
@@ -365,33 +448,6 @@ def test_damaged_history_is_refused_before_any_write(data_dir):
     assert digest(path) == before
 
 
-def test_file_without_the_introduced_column_is_upgraded(data_dir):
-    make_db(
-        data_dir,
-        "CREATE TABLE progress (word_id INTEGER PRIMARY KEY, "
-        "interval INTEGER NOT NULL DEFAULT 0, reps INTEGER NOT NULL "
-        "DEFAULT 0, ease REAL NOT NULL DEFAULT 2.5, due TEXT, "
-        "last_reviewed TEXT, seen INTEGER NOT NULL DEFAULT 0, correct "
-        "INTEGER NOT NULL DEFAULT 0, wrong INTEGER NOT NULL DEFAULT 0);"
-        "CREATE TABLE sessions (id INTEGER PRIMARY KEY, started TEXT, "
-        "finished TEXT NOT NULL, mode TEXT NOT NULL, range_start INTEGER, "
-        "range_end INTEGER, words INTEGER NOT NULL, answers INTEGER NOT "
-        "NULL, mistakes INTEGER NOT NULL);"
-        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        "INSERT INTO meta VALUES ('schema_version', '1');"
-        "INSERT INTO progress VALUES "
-        "(4, 1, 1, 2.5, '2026-10-07', '2026-10-06T09:00:00', 1, 1, 0);",
-    )
-    store = Store(data_dir)
-    old = store.get_progress(4)
-    assert (old.seen, old.due, old.introduced) == (1, date(2026, 10, 7), None)
-    store.save_progress(
-        Progress(word_id=5, seen=1, introduced=date(2026, 10, 6)),
-    )
-    assert store.get_progress(5).introduced == date(2026, 10, 6)
-    store.close()
-
-
 def test_data_dir_override_order(tmp_path, monkeypatch):
     monkeypatch.setenv("SEITO_DATA_DIR", str(tmp_path / "from-env"))
     assert resolve_data_dir(tmp_path / "flag") == tmp_path / "flag"
@@ -401,9 +457,13 @@ def test_data_dir_override_order(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("blank", ["", "  "])
-def test_blank_data_dir_is_refused(blank):
+def test_blank_data_dir_is_refused(blank, monkeypatch):
     with pytest.raises(ValueError, match="empty"):
         resolve_data_dir(blank)
+    # Set but blank is a mistake too, not a request for the default.
+    monkeypatch.setenv("SEITO_DATA_DIR", blank)
+    with pytest.raises(ValueError, match="SEITO_DATA_DIR"):
+        resolve_data_dir()
 
 
 def test_platform_data_dir(tmp_path, monkeypatch):

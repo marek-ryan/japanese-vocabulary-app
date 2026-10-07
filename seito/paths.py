@@ -34,14 +34,20 @@ def resolve_data_dir(override: str | os.PathLike[str] | None = None) -> Path:
     """Pick the data folder: --data-dir, then SEITO_DATA_DIR, then default.
 
     Nothing is created here. The store makes the folder on its first write.
-    An empty `override` is refused rather than read as "not given", so a
-    script passing an unset variable never lands in the real profile.
+    An empty `override` or SEITO_DATA_DIR raises ValueError rather than
+    being read as "not given", so a script passing an unset variable never
+    lands in the real profile.
     """
     if override is not None:
         if not os.fspath(override).strip():
             raise ValueError("the data folder can't be an empty path")
         return Path(override).expanduser().resolve()
     from_env = os.environ.get(DATA_DIR_ENV)
-    if from_env:
-        return Path(from_env).expanduser().resolve()
-    return platform_data_dir()
+    if from_env is None:
+        return platform_data_dir()
+    if not from_env.strip():
+        raise ValueError(
+            f"{DATA_DIR_ENV} is set but empty. Unset it, or set it to a "
+            "folder."
+        )
+    return Path(from_env).expanduser().resolve()

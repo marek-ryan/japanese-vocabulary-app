@@ -18,10 +18,10 @@ from pathlib import Path
 
 import pytest
 
-# Per-user folders for the whole run. matplotlib, imported just below, and
-# GTK, imported by its tests, write their caches as they load and remember
-# where, so these have to be in place before either loads. Each test still
-# gets folders of its own from isolated_env.
+# Per-user folders for the whole run. matplotlib and GTK write their caches
+# as they load and remember where, so these have to be in place before any
+# test imports either. Each test still gets folders of its own from
+# isolated_env.
 RUN_HOME = Path(tempfile.mkdtemp(prefix="seito-tests-"))
 for _name, _folder in {
     "HOME": "home",
@@ -145,7 +145,6 @@ def ctx(words, store, clock, data_dir):
         store=store,
         sounds=Sounds(enabled=False),
         settings=Settings(),
-        data_dir=data_dir,
         clock=clock,
     )
     yield context

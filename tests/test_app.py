@@ -108,6 +108,33 @@ def test_gtk_check_catches_missing_typelibs(monkeypatch, error):
     assert app.gtk_available() is False
 
 
+@pytest.mark.parametrize(
+    ("gtk", "adw", "usable"),
+    [
+        ((4, 14), (1, 5), True),
+        # Ubuntu 22.04: no Adw.Dialog yet.
+        ((4, 6), (1, 1), False),
+        ((4, 12), (1, 4), False),
+    ],
+)
+def test_gtk_check_needs_new_enough_versions(monkeypatch, gtk, adw, usable):
+    def library(version):
+        major, minor = version
+        return types.SimpleNamespace(
+            get_major_version=lambda: major, get_minor_version=lambda: minor,
+        )
+
+    fake_gi = types.ModuleType("gi")
+    fake_gi.require_version = lambda namespace, version: None
+    repository = types.ModuleType("gi.repository")
+    repository.Gtk = library(gtk)
+    repository.Adw = library(adw)
+    fake_gi.repository = repository
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    assert app.gtk_available() is usable
+
+
 def test_missing_pyside_is_reported(monkeypatch):
     monkeypatch.setitem(sys.modules, "PySide6", None)
     assert app.qt_available() is False
@@ -136,6 +163,19 @@ def test_bad_flag_combinations(argv, capsys):
     assert exit_info.value.code == 2
 
 
+@pytest.mark.parametrize("blank", ["", " "])
+def test_blank_data_dir_variable_is_refused(
+    fake_ui, monkeypatch, capsys, blank,
+):
+    monkeypatch.setenv("SEITO_DATA_DIR", blank)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--ui", "qt"])
+    assert exit_info.value.code == 2
+    assert "SEITO_DATA_DIR is set but empty" in capsys.readouterr().err
+    assert not fake_ui.calls
+    assert not platform_data_dir().exists()
+
+
 def test_requested_toolkit_missing(monkeypatch, capsys):
     monkeypatch.setattr(app, "qt_available", lambda: False)
     assert main(["--ui", "qt"]) == 1
@@ -146,7 +186,7 @@ def test_ui_gets_a_working_context(fake_ui, tmp_path):
     target = tmp_path / "progress"
 
     def hook(ctx: AppContext) -> int:
-        assert ctx.data_dir == target
+        assert ctx.store.data_dir == target
         assert not ctx.demo
         assert ctx.title == "Seito"
         assert ctx.app_id == app_id_for(target)
@@ -242,18 +282,18 @@ def test_opening_and_closing_writes_nothing(fake_ui, tmp_path):
 
 def test_default_data_dir_comes_from_environment(fake_ui, isolated_env):
     assert main(["--ui", "qt"]) == 0
-    assert fake_ui.calls[0].data_dir == isolated_env / "seito-data"
+    assert fake_ui.calls[0].store.data_dir == isolated_env / "seito-data"
 
 
 def test_demo_uses_a_temporary_folder(fake_ui, isolated_env):
     seen = {}
 
     def hook(ctx: AppContext) -> int:
-        seen["dir"] = ctx.data_dir
+        seen["dir"] = ctx.store.data_dir
         assert ctx.demo
         assert ctx.title == "Seito (demo)"
         assert ctx.app_id.endswith(".Demo")
-        assert ctx.data_dir.is_relative_to(isolated_env / "tmp")
+        assert ctx.store.data_dir.is_relative_to(isolated_env / "tmp")
         assert len(ctx.history()) > 10
         overview = ctx.overview()
         assert overview.studied > 20
@@ -473,7 +513,6 @@ def test_sounds_play_on_the_dummy_driver():
         assert sounds.available
         sounds.play_correct()
         sounds.play_incorrect()
-        sounds.stop()
     finally:
         sounds.close()
 

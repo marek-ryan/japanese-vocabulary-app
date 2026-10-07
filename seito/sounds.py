@@ -77,10 +77,6 @@ class Sounds:
     def play_incorrect(self) -> None:
         self._play(INCORRECT_FILE)
 
-    def stop(self) -> None:
-        if self._channel is not None:
-            self._channel.stop()
-
     def close(self) -> None:
         """Release the audio device."""
         if self._mixer is not None:

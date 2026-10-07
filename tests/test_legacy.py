@@ -443,6 +443,15 @@ def test_history_that_is_not_utf8_aborts(old_dir, store, words):
     assert store.get_meta("imported_from") is None
 
 
+def test_history_that_is_not_csv_aborts(old_dir, store, words):
+    with open(old_dir / "user_data.csv", "a", encoding="utf-8") as handle:
+        handle.write('2024/03/20 10:00,"10,90,1,10\n' + "x" * 200_000)
+    with pytest.raises(LegacyImportError, match="can't be read as CSV"):
+        import_legacy(old_dir, store, words, now=NOW)
+    assert store.all_progress() == {}
+    assert store.get_meta("imported_from") is None
+
+
 def test_report_survives_a_console_without_kana(
     old_dir, tmp_path, monkeypatch,
 ):

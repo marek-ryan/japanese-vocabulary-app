@@ -14,8 +14,9 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, TypeVar
+from urllib.parse import quote
 
 from seito.paths import DB_NAME
 from seito.srs import Progress
@@ -24,11 +25,12 @@ SCHEMA_VERSION = 1
 
 RowT = TypeVar("RowT")
 
-# Run once, on a new or empty file, as one transaction: a file that has a
-# schema_version always has every table.
+# Run on a new or empty file, as one transaction: a file that has a
+# schema_version always has every table. Two windows opening a new folder
+# at once both run it, and the one that waits finds the tables in place.
 SCHEMA = f"""
-BEGIN;
-CREATE TABLE progress (
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS progress (
     word_id       INTEGER PRIMARY KEY,
     interval      INTEGER NOT NULL DEFAULT 0,
     reps          INTEGER NOT NULL DEFAULT 0,
@@ -40,7 +42,7 @@ CREATE TABLE progress (
     wrong         INTEGER NOT NULL DEFAULT 0,
     introduced    TEXT
 );
-CREATE TABLE sessions (
+CREATE TABLE IF NOT EXISTS sessions (
     id          INTEGER PRIMARY KEY,
     started     TEXT,
     finished    TEXT    NOT NULL,
@@ -51,11 +53,12 @@ CREATE TABLE sessions (
     answers     INTEGER NOT NULL,
     mistakes    INTEGER NOT NULL
 );
-CREATE TABLE meta (
+CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT INTO meta (key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');
+INSERT OR IGNORE INTO meta (key, value)
+    VALUES ('schema_version', '{SCHEMA_VERSION}');
 COMMIT;
 """
 
@@ -136,6 +139,17 @@ def _parse_time(text: str | None) -> datetime | None:
     return datetime.fromisoformat(text) if text else None
 
 
+def read_only_uri(path: PurePath) -> str:
+    """A URI that opens `path` read-only in SQLite, on any platform.
+
+    Path.as_uri() turns a Windows share, \\\\server\\share, into
+    file://server/share, which SQLite refuses for naming a host.
+    """
+    posix = path.as_posix()
+    root = "" if posix.startswith("/") else "/"
+    return f"file://{root}{quote(posix, safe='/:')}?mode=ro"
+
+
 def _reason(error: OSError, path: Path) -> str:
     """The OS error for a message that already names `path`."""
     if not error.strerror:
@@ -153,10 +167,6 @@ class Store:
         self.path = self.data_dir / DB_NAME
         self._conn: sqlite3.Connection | None = None
         self._depth = 0
-
-    @property
-    def exists(self) -> bool:
-        return self._conn is not None or self.path.exists()
 
     def close(self) -> None:
         if self._conn is not None:
@@ -207,9 +217,9 @@ class Store:
                 f"Can't open {self.path}: {_reason(error, self.path)}"
             ) from error
         self._roll_back_interrupted_write()
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
         problems: list[str] = []
         try:
+            uri = read_only_uri(self.path.resolve())
             with closing(sqlite3.connect(uri, uri=True)) as conn:
                 names = {
                     row[0] for row in conn.execute(
@@ -253,34 +263,18 @@ class Store:
             )
         return version
 
-    @staticmethod
-    def _add_missing_columns(conn: sqlite3.Connection) -> None:
-        """Bring a version 1 file up to the current tables.
-
-        The first version 1 files have no progress.introduced. It stays
-        empty for their rows, so those words don't count against today's
-        new words.
-        """
-        columns = {
-            row[1] for row in conn.execute("PRAGMA table_info(progress)")
-        }
-        if "introduced" not in columns:
-            conn.execute("ALTER TABLE progress ADD COLUMN introduced TEXT")
-
     def _open(self) -> sqlite3.Connection:
         version = self._schema_version()
         try:
             conn = sqlite3.connect(self.path, isolation_level=None)
         except sqlite3.Error as error:
             raise StoreError(f"Can't open {self.path}: {error}") from error
-        try:
-            if version is None:
+        if version is None:
+            try:
                 conn.executescript(SCHEMA)
-            else:
-                self._add_missing_columns(conn)
-        except sqlite3.Error as error:
-            conn.close()
-            raise StoreError(f"Can't open {self.path}: {error}") from error
+            except sqlite3.Error as error:
+                conn.close()
+                raise StoreError(f"Can't open {self.path}: {error}") from error
         return conn
 
     def _reader(self) -> sqlite3.Connection | None:
@@ -318,7 +312,11 @@ class Store:
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Group writes so they all land or none do."""
+        """Group writes so they all land or none do.
+
+        Whatever goes wrong, the connection comes out of the transaction,
+        so a later write can't land in one that is never committed.
+        """
         outer = self._depth == 0
         if outer:
             self._write("BEGIN IMMEDIATE")
@@ -328,11 +326,30 @@ class Store:
         except BaseException:
             self._depth -= 1
             if outer:
-                self._writer().execute("ROLLBACK")
+                self._abandon_transaction()
             raise
         self._depth -= 1
         if outer:
-            self._write("COMMIT")
+            try:
+                self._write("COMMIT")
+            except StoreError:
+                self._abandon_transaction()
+                raise
+
+    def _abandon_transaction(self) -> None:
+        """Roll back what is still open, or drop the connection if it can't.
+
+        SQLite has already rolled back by itself after some errors, such as
+        a full disk, and a COMMIT that failed leaves the transaction open.
+        """
+        conn = self._conn
+        if conn is None or not conn.in_transaction:
+            return
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            # Closing a connection rolls back what it had open.
+            self.close()
 
     # ------------------------------------------------------------------
     # Progress

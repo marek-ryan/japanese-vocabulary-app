@@ -13,15 +13,13 @@ import logging
 import random
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-
-from matplotlib.figure import Figure
+from typing import TYPE_CHECKING
 
 from seito import APP_ID, APP_NAME, __version__
-from seito.chart import build_progress_figure
 from seito.legacy import LegacyImportError, import_legacy
 from seito.paths import platform_data_dir, resolve_data_dir
 from seito.session import (
@@ -39,7 +37,14 @@ from seito.sounds import Sounds
 from seito.store import Mode, SessionRecord, Store, StoreError
 from seito.words import Word, WordList
 
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+
 UI_CHOICES = ("gtk", "qt")
+# Adw.Dialog and Adw.AlertDialog are new in libadwaita 1.5. Older systems,
+# such as Debian 12 and Ubuntu 22.04, get the Qt version.
+GTK_NEEDED = (4, 12)
+ADW_NEEDED = (1, 5)
 # What a shell reports for a process ended by Ctrl+C.
 INTERRUPTED = 130
 
@@ -63,7 +68,6 @@ class AppContext:
     store: Store
     sounds: Sounds
     settings: Settings
-    data_dir: Path
     demo: bool = False
     clock: Clock = datetime.now
     argv: list[str] = field(default_factory=lambda: [APP_NAME.lower()])
@@ -83,9 +87,29 @@ class AppContext:
             self.words, self.store, settings or self.settings, self.today(),
         )
 
-    def parse_range(self, start_text: str, end_text: str) -> tuple[int, int]:
-        """Read the From and To fields. Raises InvalidRange."""
-        return parse_range(start_text, end_text, self.words)
+    def form_settings(
+        self,
+        mode: Mode,
+        length: int,
+        categories: Iterable[int],
+        start_text: str,
+        end_text: str,
+    ) -> Settings:
+        """The start page's choices, on top of the saved settings.
+
+        The From and To fields are only read for a range drill. Raises
+        InvalidRange.
+        """
+        settings = replace(
+            self.settings,
+            mode=mode,
+            length=length,
+            categories=frozenset(categories),
+        )
+        if mode is Mode.RANGE:
+            start, end = parse_range(start_text, end_text, self.words)
+            settings = replace(settings, range_start=start, range_end=end)
+        return settings
 
     def start_session(self, settings: Settings) -> Session:
         """Start a session and remember the settings for next time.
@@ -131,6 +155,9 @@ class AppContext:
         font: str | None = None,
     ) -> Figure:
         """The progress chart, in the window's theme and font family."""
+        # matplotlib takes a while to load, and only Progress needs it.
+        from seito.chart import build_progress_figure
+
         return build_progress_figure(
             self.history(), dark=dark, background=background, font=font,
         )
@@ -165,15 +192,22 @@ class AppContext:
 
 
 def gtk_available() -> bool:
+    """True if GTK 4 and libadwaita load and are new enough."""
     try:
         import gi
 
         gi.require_version("Gtk", "4.0")
         gi.require_version("Adw", "1")
-        from gi.repository import Adw, Gtk  # noqa: F401
+        from gi.repository import Adw, Gtk
     except (ImportError, ValueError):
         return False
-    return True
+    gtk = (Gtk.get_major_version(), Gtk.get_minor_version())
+    adw = (Adw.get_major_version(), Adw.get_minor_version())
+    return gtk >= GTK_NEEDED and adw >= ADW_NEEDED
+
+
+def _version(numbers: tuple[int, int]) -> str:
+    return ".".join(str(number) for number in numbers)
 
 
 def qt_available() -> bool:
@@ -193,8 +227,9 @@ def choose_ui(requested: str | None, platform: str = sys.platform) -> str:
     if requested == "gtk":
         if not gtk_available():
             raise UiUnavailable(
-                "GTK 4 and libadwaita are not available. Install them, "
-                "or run with --ui qt."
+                f"Needs GTK {_version(GTK_NEEDED)} and libadwaita "
+                f"{_version(ADW_NEEDED)} or newer. Install them, or run "
+                "with --ui qt."
             )
         return "gtk"
     if requested == "qt":
@@ -210,8 +245,9 @@ def choose_ui(requested: str | None, platform: str = sys.platform) -> str:
         return "qt"
     if platform.startswith("linux"):
         raise UiUnavailable(
-            "Neither GTK 4 with libadwaita nor PySide6 is available. "
-            "See the README for the packages to install."
+            f"Neither GTK {_version(GTK_NEEDED)} with libadwaita "
+            f"{_version(ADW_NEEDED)} nor PySide6 is available. See the "
+            "README for the packages to install."
         )
     raise UiUnavailable(
         "PySide6 is not installed. Install it with "
@@ -417,7 +453,6 @@ def run_ui(
         store=store,
         sounds=Sounds(),
         settings=settings,
-        data_dir=data_dir,
         demo=demo,
         clock=clock,
         argv=sys.argv[:1] or [APP_NAME.lower()],
@@ -442,13 +477,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--demo can't be combined with --data-dir or --import-from"
         )
 
+    def data_dir() -> Path:
+        try:
+            return resolve_data_dir(args.data_dir)
+        except ValueError as error:
+            parser.error(str(error))
+
     words = WordList.load()
     if args.import_from:
         return run_import(
-            args.import_from,
-            resolve_data_dir(args.data_dir),
-            words,
-            dry_run=args.dry_run,
+            args.import_from, data_dir(), words, dry_run=args.dry_run,
         )
 
     try:
@@ -461,7 +499,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # KeyboardInterrupt; by then run_ui has saved and closed everything.
     try:
         if not args.demo:
-            return run_ui(ui_name, words, resolve_data_dir(args.data_dir))
+            return run_ui(ui_name, words, data_dir())
         with tempfile.TemporaryDirectory(
             prefix="seito-demo-", ignore_cleanup_errors=True,
         ) as demo_dir:

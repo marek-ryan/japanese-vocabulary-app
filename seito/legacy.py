@@ -26,7 +26,7 @@ from pathlib import Path
 
 from seito.paths import LEGACY_DIR_NAME
 from seito.srs import DEFAULT_EASE, MAX_INTERVAL, Progress
-from seito.store import Mode, SessionRecord, Store
+from seito.store import Mode, SessionRecord, Store, read_only_uri
 from seito.words import WordList
 
 LEGACY_DB = "words.db"
@@ -228,20 +228,19 @@ def read_legacy_progress(
         key = (word.japanese, word.english)
         ids_by_key.setdefault(key, []).append(word.id)
 
-    uri = f"{db_copy.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
     try:
-        rows = conn.execute(
-            "SELECT japanese, english, interval, repetitions, ease_factor, "
-            "next_review_date, last_reviewed, times_seen, times_correct, "
-            "times_wrong FROM words WHERE times_seen > 0 ORDER BY id"
-        ).fetchall()
-    except sqlite3.DatabaseError as error:
+        uri = read_only_uri(db_copy.resolve())
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            rows = conn.execute(
+                "SELECT japanese, english, interval, repetitions, "
+                "ease_factor, next_review_date, last_reviewed, times_seen, "
+                "times_correct, times_wrong FROM words WHERE times_seen > 0 "
+                "ORDER BY id"
+            ).fetchall()
+    except sqlite3.Error as error:
         raise LegacyImportError(
             f"{LEGACY_DB} is not a database from the old app: {error}"
         ) from error
-    finally:
-        conn.close()
 
     progress: list[Progress] = []
     unmatched: list[tuple[str, str]] = []
@@ -295,16 +294,21 @@ def read_legacy_history(csv_copy: Path) -> list[SessionRecord]:
     count dropped a word only once it was typed right, so its answers are
     words plus mistakes. The old SRS sessions asked each word once.
     """
-    try:
-        with open(csv_copy, encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
+    with open(csv_copy, encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        try:
             fieldnames = reader.fieldnames or []
             rows = list(reader)
-    except UnicodeDecodeError as error:
-        raise LegacyImportError(
-            f"{LEGACY_HISTORY} is not UTF-8 text ({error.reason} at byte "
-            f"{error.start}), nothing was imported."
-        ) from error
+        except UnicodeDecodeError as error:
+            raise LegacyImportError(
+                f"{LEGACY_HISTORY} is not UTF-8 text ({error.reason} at "
+                f"byte {error.start}), nothing was imported."
+            ) from error
+        except csv.Error as error:
+            raise LegacyImportError(
+                f"{LEGACY_HISTORY} can't be read as CSV near line "
+                f"{reader.line_num} ({error}), nothing was imported."
+            ) from error
     missing = [name for name in HISTORY_COLUMNS if name not in fieldnames]
     if missing:
         raise LegacyImportError(
