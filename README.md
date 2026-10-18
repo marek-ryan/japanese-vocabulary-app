@@ -9,10 +9,10 @@ It runs on Linux with GTK 4 and libadwaita, and on Windows with Qt. Progress sta
 ## What it does
 
 - Five groups of 200 by frequency: Beginner (1-200), Elementary, Intermediate, Advanced and Expert (801-1000).
-- **Spaced repetition** (SRS) asks today's reviews first, then new words from the ticked groups, most common first, at most 10 new a day. Words first met in a drill count towards the 10. A session is 20 words by default, 1 to 100.
+- **Spaced repetition** (SRS) asks today's reviews first, then new words from the checked groups, most common first, at most 10 new a day. Words first met in a drill count toward the 10. A session is 20 words by default, 1 to 100.
 - **Word range** drills any stretch of the list by rank, both ends included, in random order.
-- **Difficult words** drills the words you get right less than 70% of the time, the weakest when they don't all fit. The first answer to each counts towards its accuracy, so practice can take a word off the list.
-- Type the answer in kana or kanji and press Enter. The next word shows straight away. The previous one stays on screen with its correct form, in large type if you got it wrong.
+- **Difficult words** drills the words you get right less than 70% of the time, the weakest when they don't all fit. The first answer to each counts toward its accuracy, so practice can take a word off the list.
+- Type the answer in kana or kanji and press Enter. The next word shows right away. The previous one stays on screen with its correct form, in large type if you got it wrong.
 - A missed word comes back after three others until it is typed right. Only the first try counts for its schedule.
 - Hiragana and katakana count the same, as do full-width and half-width characters. Spaces around the answer are ignored and an empty Enter does nothing.
 - Some prompts fit more than one word: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Any of them counts as right, but if you typed the other one, the asked word comes back until you type it, and its answer stays hidden.
@@ -135,7 +135,7 @@ python main.py --import-from path/to/old/data
 ```
 
 - The files are copied to `legacy/` in the data folder and checked by SHA-256. Only the copies are read, and the old folder is never changed.
-- Words are matched by Japanese and English, so the reading fixes keep their progress. Anything unreadable stops the import before the database changes.
+- Words are matched by Japanese and English, so words whose readings were corrected keep their progress. Anything unreadable stops the import before the database changes.
 - Ease above 2.5 is lowered to 2.5 and review gaps are capped at 365 days. A data folder takes one import.
 
 ## Tests
