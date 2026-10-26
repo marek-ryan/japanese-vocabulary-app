@@ -202,6 +202,11 @@ class XInput:
         self.sync()
 
     def click_at(self, x: int, y: int) -> None:
+        # Arrive in two motions, as a real pointer does. After a popover
+        # closes, GTK 4.14 sends a click that follows a single motion to
+        # the closed popover.
+        self.move(x - 1, y)
+        pump(0.05)
         self.move(x, y)
         pump(0.05)
         self.click_here()
