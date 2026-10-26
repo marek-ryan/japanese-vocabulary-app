@@ -1170,9 +1170,10 @@ class WordsDialog(Adw.Dialog):
     """Every word with its progress and schedule, to search and sort."""
 
     def __init__(self, window: SeitoWindow) -> None:
-        # The minimum size a breakpoint needs, as in ProgressDialog.
+        # Wide enough for every column at a 12 pt font. The minimum size is
+        # what a breakpoint needs, as in ProgressDialog.
         super().__init__(
-            title=labels.WORDS_TITLE, content_width=960, content_height=720,
+            title=labels.WORDS_TITLE, content_width=1280, content_height=960,
             width_request=360, height_request=294,
         )
         self.main_window = window

@@ -776,18 +776,18 @@ class StartPage(QWidget):
         row.setContentsMargins(16, 0, 16, 0)
         self.scroller = scroller = scroll_area(row)
 
-        self.progress_button = make_button("Progress")
         self.words_button = make_button(labels.WORDS_TITLE)
         self.words_button.setToolTip(labels.WORDS_TOOLTIP)
+        self.progress_button = make_button("Progress")
         self.start_button = make_button("Start", primary=True)
-        self.progress_button.clicked.connect(self.progress_requested)
         self.words_button.clicked.connect(self.words_requested)
+        self.progress_button.clicked.connect(self.progress_requested)
         self.start_button.clicked.connect(self.start_requested)
         actions = QHBoxLayout()
         # The bar lines up with the cards above it.
         actions.setContentsMargins(0, 0, 0, 0)
-        actions.addWidget(self.progress_button)
         actions.addWidget(self.words_button)
+        actions.addWidget(self.progress_button)
         actions.addStretch(1)
         actions.addWidget(self.start_button)
         bar = clamp(actions)
@@ -1105,16 +1105,16 @@ class ResultsPage(QWidget):
             self.values[key] = value
         grid.setColumnStretch(0, 1)
 
-        self.progress_button = make_button("Progress")
         self.words_button = make_button(labels.WORDS_TITLE)
         self.words_button.setToolTip(labels.WORDS_TOOLTIP)
+        self.progress_button = make_button("Progress")
         self.continue_button = make_button("Continue", primary=True)
-        self.progress_button.clicked.connect(self.progress_requested)
         self.words_button.clicked.connect(self.words_requested)
+        self.progress_button.clicked.connect(self.progress_requested)
         self.continue_button.clicked.connect(self.continue_requested)
         buttons = QHBoxLayout()
-        buttons.addWidget(self.progress_button)
         buttons.addWidget(self.words_button)
+        buttons.addWidget(self.progress_button)
         buttons.addStretch(1)
         buttons.addWidget(self.continue_button)
 
@@ -1532,7 +1532,8 @@ class WordsDialog(QDialog):
         self.proxy.set_filter(*self._chosen_filter())
         self.reload()
         self.search_edit.setFocus()
-        fit_to_screen(self, QSize(1080, 720))
+        # Wide enough for every column without scrolling sideways.
+        fit_to_screen(self, QSize(1280, 960))
 
     def _make_table(self) -> QTableView:
         table = QTableView()
