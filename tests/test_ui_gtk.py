@@ -74,9 +74,14 @@ from gi.repository import (  # noqa: E402
 )
 
 from seito import ui_gtk  # noqa: E402
-from seito.labels import MAX_ANSWER_LENGTH  # noqa: E402
+from seito.labels import MAX_ANSWER_LENGTH, word_sort_keys  # noqa: E402
 from seito.paths import DB_NAME  # noqa: E402
-from seito.session import Settings  # noqa: E402
+from seito.session import (  # noqa: E402
+    Settings,
+    Show,
+    Status,
+    word_row_matches,
+)
 from seito.srs import Progress  # noqa: E402
 from seito.store import Mode, Store, StoreError  # noqa: E402
 
@@ -426,6 +431,26 @@ class Driver:
         self.x.type_text(text)
         pump(0.1)
 
+    def choose(self, dropdown: Gtk.DropDown, choice: str) -> None:
+        """Open a drop-down and click one of its choices."""
+
+        def item() -> Gtk.Label | None:
+            found = find(
+                dropdown, Gtk.Label,
+                lambda label: label.get_label() == choice
+                and label.get_ancestor(Gtk.Popover) is not None
+                and label.get_mapped(),
+            )
+            return found[0] if found else None
+
+        self.click(dropdown)
+        wait_until(item, what=f"{choice!r} in the drop-down")
+        self.click(item())
+        wait_until(
+            lambda: dropdown.get_selected_item().get_string() == choice,
+            what=f"{choice!r} to be picked",
+        )
+
     def answer(self, text: str, key: str = "Return") -> None:
         entry = self.window.answer_entry
         entry.grab_focus()
@@ -628,10 +653,11 @@ def test_tab_goes_through_the_start_page(ui):
     # Each option is one stop, in order, and Tab never gets stuck.
     window = ui.window
     window.progress_button.grab_focus()
-    assert tab_stops(ui, 11) == [
+    assert tab_stops(ui, 12) == [
         "Spaced repetition (SRS)", "Word range", "Difficult words", "length",
         "Beginner (1-200)", "Elementary (201-400)", "Intermediate (401-600)",
-        "Advanced (601-800)", "Expert (801-1000)", "Start", "Progress",
+        "Advanced (601-800)", "Expert (801-1000)", "Start", "Words",
+        "Progress",
     ]
     window.start_button.grab_focus()
     assert tab_stops(ui, 3, "Shift_L") == [
@@ -802,7 +828,7 @@ def test_nothing_to_study_message_and_escape(ui):
     assert ui.page() == "start"
 
 
-@pytest.mark.parametrize("opened", ["progress", "alert"])
+@pytest.mark.parametrize("opened", ["progress", "words", "alert"])
 def test_ctrl_w_closes_a_dialog_and_ctrl_q_the_window(ui, opened):
     window = ui.window
 
@@ -810,6 +836,9 @@ def test_ctrl_w_closes_a_dialog_and_ctrl_q_the_window(ui, opened):
         if opened == "progress":
             ui.click(window.progress_button)
             ui.wait_for_dialog(ui_gtk.ProgressDialog)
+        elif opened == "words":
+            ui.click(window.words_button)
+            ui.wait_for_dialog(ui_gtk.WordsDialog)
         else:
             ui.click_text(window.mode_checks[Mode.DIFFICULT])
             ui.click(window.start_button)
@@ -1085,16 +1114,23 @@ def chart_canvas(dialog: ui_gtk.ProgressDialog):
     return canvases[0]
 
 
-def test_double_click_opens_one_progress(ui):
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("progress_button", ui_gtk.ProgressDialog),
+        ("words_button", ui_gtk.WordsDialog),
+    ],
+)
+def test_double_click_opens_one_dialog(ui, name, kind):
     # With the pointer held still, the second click reached the button
     # again through the dialog as it opened.
     window = ui.window
-    ui.x.click_at(*ui.on_screen(window.progress_button))
+    ui.x.click_at(*ui.on_screen(getattr(window, name)))
     pump(0.15)
     ui.x.click_here()
-    ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    ui.wait_for_dialog(kind)
     pump(0.3)
-    assert len(find(window, ui_gtk.ProgressDialog)) == 1
+    assert len(find(window, kind)) == 1
     ui.key("Escape")
     ui.wait_for_no_dialog()
 
@@ -1263,21 +1299,317 @@ def test_chart_follows_the_theme(demo_ui):
     pump(0.5)
     dark = chart_canvas(dialog).figure
     assert dark is not light
-    def tick_colour(figure) -> str:
+    def tick_color(figure) -> str:
         return figure.axes[0].yaxis.get_major_ticks()[0].label1.get_color()
 
-    def ring_colour(figure) -> str:
+    def ring_color(figure) -> str:
         return figure.axes[0].lines[-1].get_markeredgecolor()
 
-    assert tick_colour(light) != tick_colour(dark)
+    assert tick_color(light) != tick_color(dark)
     # The markers are ringed in the new window color, not the old one.
-    assert ring_colour(dark) == ui_gtk._surface_hex() != ring_colour(light)
+    assert ring_color(dark) == ui_gtk._surface_hex() != ring_color(light)
     assert light.patch.get_alpha() == 0 and dark.patch.get_alpha() == 0
     dialog.close()
     demo_ui.wait_for_no_dialog()
     manager.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
     pump(0.3)
     assert dialog._style_handler == 0
+
+
+# ----------------------------------------------------------------------
+# Words dialog
+# ----------------------------------------------------------------------
+
+
+def open_words(driver: Driver) -> ui_gtk.WordsDialog:
+    driver.click(driver.window.words_button)
+    return driver.wait_for_dialog(ui_gtk.WordsDialog)
+
+
+def shown_ids(dialog: ui_gtk.WordsDialog) -> list[int]:
+    model = dialog.table.get_model()
+    return [
+        model.get_item(index).row.word.id
+        for index in range(model.get_n_items())
+    ]
+
+
+def shown_cells(dialog: ui_gtk.WordsDialog) -> list[Gtk.Label]:
+    """The cell labels on screen; the table only builds rows in view."""
+    return [
+        label for label in find(dialog.table, Gtk.Label)
+        if label.get_mapped() and label.get_parent().get_css_name() == "cell"
+    ]
+
+
+def click_title(
+    driver: Driver, dialog: ui_gtk.WordsDialog, title: str,
+) -> None:
+    """Click a column title, scrolling the table sideways to it first."""
+    table = dialog.table
+    columns = table.get_columns()
+    column = next(
+        columns.get_item(index) for index in range(columns.get_n_items())
+        if columns.get_item(index).get_title() == title
+    )
+    table.scroll_to(0, column, Gtk.ListScrollFlags.NONE, None)
+    pump(0.2)
+    found = find(table, Gtk.Label, lambda label: label.get_label() == title)
+    assert len(found) == 1, f"no single {title!r} column title"
+    driver.click(found[0])
+
+
+def wait_for_count(dialog: ui_gtk.WordsDialog, text: str) -> None:
+    wait_until(
+        lambda: dialog.count_label.get_label() == text,
+        what=f"the count to read {text!r}",
+    )
+
+
+def matching_ids(ctx, query="", show=Show.ALL, group=None) -> list[int]:
+    today = ctx.today()
+    return [
+        row.word.id for row in ctx.word_rows()
+        if word_row_matches(row, query, show, group, today)
+    ]
+
+
+def test_words_open_on_the_studied_words(demo_ui):
+    window = demo_ui.window
+    overview = window.ctx.overview()
+    assert button(window, "Words") is window.words_button
+    assert window.words_button.get_tooltip_text() == (
+        "Every word with its progress and schedule"
+    )
+    origin = Graphene.Point().init(0, 0)
+    found, words_at = window.words_button.compute_point(window, origin)
+    assert found
+    found, progress_at = window.progress_button.compute_point(window, origin)
+    assert found and words_at.x < progress_at.x
+
+    dialog = open_words(demo_ui)
+    assert dialog.get_title() == "Words"
+    assert has_focus(dialog.search_entry)
+    assert dialog.show_dropdown.get_selected_item().get_string() == "Studied"
+    assert dialog.group_dropdown.get_selected_item().get_string() == "All"
+    assert dialog.count_label.get_label() == (
+        f"{overview.studied} of 999 words"
+    )
+    table = dialog.table
+    assert [c.get_title() for c in table.get_columns()] == [
+        "#", "Word", "Kana", "English", "Status", "Accuracy", "Next review",
+        "Gap", "Seen", "Last seen", "Ease",
+    ]
+    ids = shown_ids(dialog)
+    assert ids == sorted(ids)
+    assert ids == matching_ids(window.ctx, show=Show.STUDIED)
+    assert not find(table, Gtk.Editable)
+    cells = {label.get_label() for label in shown_cells(dialog)}
+    first = window.ctx.words.get(ids[0])
+    assert {str(first.id), first.japanese, first.english} <= cells
+    assert "New" not in cells
+    demo_ui.key("Escape")
+    demo_ui.wait_for_no_dialog()
+
+
+def test_search_narrows_the_words(demo_ui):
+    ctx = demo_ui.window.ctx
+    dialog = open_words(demo_ui)
+    demo_ui.choose(dialog.show_dropdown, "All")
+    wait_for_count(dialog, "999 of 999 words")
+
+    demo_ui.fill(dialog.search_entry, "みる")
+    wait_for_count(dialog, "1 of 999 words")
+    assert shown_ids(dialog) == matching_ids(ctx, "みる") == [2]
+    demo_ui.fill(dialog.search_entry, "look")
+    english = matching_ids(ctx, "look")
+    wait_for_count(dialog, f"{len(english)} of 999 words")
+    assert 2 in english and shown_ids(dialog) == english
+    # Katakana is read as hiragana, as in answers.
+    demo_ui.fill(dialog.search_entry, "ミル")
+    wait_for_count(dialog, "1 of 999 words")
+    assert shown_ids(dialog) == [2]
+
+    demo_ui.fill(dialog.search_entry, "zzz")
+    wait_for_count(dialog, "0 of 999 words")
+    assert dialog.stack.get_visible_child_name() == "empty"
+    assert not dialog.table.get_mapped()
+    assert dialog.empty_page.get_title() == "No matching words"
+    assert dialog.empty_page.get_description() == (
+        "Search by kanji, kana, English or rank."
+    )
+    # A number is a rank, not part of one.
+    demo_ui.fill(dialog.search_entry, "12")
+    wait_for_count(dialog, "1 of 999 words")
+    assert shown_ids(dialog) == [12]
+    demo_ui.key("BackSpace")
+    demo_ui.key("BackSpace")
+    wait_for_count(dialog, "999 of 999 words")
+    assert dialog.table.get_mapped()
+    demo_ui.key("Escape")
+    demo_ui.wait_for_no_dialog()
+
+
+def test_show_and_group_filter_the_words(demo_ui):
+    ctx = demo_ui.window.ctx
+    dialog = open_words(demo_ui)
+    styles = {"Difficult": "error", "Mastered": "success"}
+    for choice, show in (
+        ("Difficult", Show.DIFFICULT), ("Mastered", Show.MASTERED),
+    ):
+        demo_ui.choose(dialog.show_dropdown, choice)
+        expected = matching_ids(ctx, show=show)
+        assert expected
+        wait_for_count(dialog, f"{len(expected)} of 999 words")
+        assert shown_ids(dialog) == expected
+        # The status reads in libadwaita's error or success color.
+        status = [
+            label for label in shown_cells(dialog)
+            if label.get_label() == choice
+        ]
+        assert status
+        for label in status:
+            assert label.has_css_class(styles[choice])
+            others = set(styles.values()) - {styles[choice]}
+            assert not any(label.has_css_class(style) for style in others)
+
+    demo_ui.choose(dialog.show_dropdown, "New")
+    demo_ui.choose(dialog.group_dropdown, "Expert")
+    expected = matching_ids(ctx, show=Show.NEW, group=5)
+    wait_for_count(dialog, f"{len(expected)} of 999 words")
+    model = dialog.table.get_model()
+    rows = [model.get_item(index).row for index in range(len(expected))]
+    assert [row.word.id for row in rows] == expected
+    assert all(
+        row.status is Status.NEW and 801 <= row.word.id <= 1000
+        for row in rows
+    )
+    demo_ui.choose(dialog.show_dropdown, "All")
+    wait_for_count(dialog, "200 of 999 words")
+    demo_ui.key("Escape")
+    demo_ui.wait_for_no_dialog()
+
+
+def test_a_header_click_sorts_the_words(demo_ui):
+    ctx = demo_ui.window.ctx
+    today = ctx.today()
+    rows = [
+        row for row in ctx.word_rows()
+        if word_row_matches(row, "", Show.STUDIED, None, today)
+    ]
+    dialog = open_words(demo_ui)
+
+    def expected(column: int, reverse: bool = False) -> list[int]:
+        # Equal keys stay in rank order either way.
+        ordered = sorted(
+            rows, key=lambda row: word_sort_keys(row)[column],
+            reverse=reverse,
+        )
+        return [row.word.id for row in ordered]
+
+    seen = 8
+    click_title(demo_ui, dialog, "Seen")
+    assert shown_ids(dialog) == expected(seen) != expected(0)
+    click_title(demo_ui, dialog, "Seen")
+    assert shown_ids(dialog) == expected(seen, reverse=True)
+    # Equal statuses go by rank, not by the Seen sorted before.
+    click_title(demo_ui, dialog, "Status")
+    assert shown_ids(dialog) == expected(ui_gtk.STATUS_COLUMN)
+    click_title(demo_ui, dialog, "#")
+    assert shown_ids(dialog) == expected(0)
+
+    # New words have no review date and go last either way.
+    demo_ui.choose(dialog.show_dropdown, "All")
+    next_review = 6
+    for reverse in (False, True):
+        click_title(demo_ui, dialog, "Next review")
+        ids = shown_ids(dialog)
+        assert ids[:len(rows)] == expected(next_review, reverse)
+        model = dialog.table.get_model()
+        assert all(
+            model.get_item(index).row.status is Status.NEW
+            for index in range(len(rows), len(ids))
+        )
+    demo_ui.key("Escape")
+    demo_ui.wait_for_no_dialog()
+
+
+def test_words_opened_mid_session_show_the_answers_so_far(ui):
+    window = ui.window
+    ui.start_range(1, 5)
+    word = window.session.current
+    ui.answer(word.kana)
+    dialog = open_words(ui)
+    ui.x.type_text(str(word.id))
+    wait_for_count(dialog, "1 of 999 words")
+    assert shown_ids(dialog) == [word.id]
+    row = dialog.table.get_model().get_item(0).row
+    assert row.status is Status.LEARNING
+    # Escape in the search closes Words and goes back to the answer.
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+    assert has_focus(window.answer_entry)
+    ui.x.type_text("ちがう")
+    ui.key("Return")
+    assert window.session.answers == 2
+
+
+@pytest.mark.parametrize(
+    "close", ["Escape in the search", "Escape in the table", "close button"],
+)
+def test_closing_words_keeps_the_app_open(demo_ui, close):
+    window = demo_ui.window
+    dialog = open_words(demo_ui)
+    if close == "Escape in the search":
+        demo_ui.x.type_text("ka")
+        pump(0.3)
+        assert has_focus(dialog.search_entry)
+        demo_ui.key("Escape")
+    elif close == "Escape in the table":
+        cells = shown_cells(dialog)
+        demo_ui.click(cells[len(cells) // 2])
+        assert has_focus(dialog.table)
+        demo_ui.key("Escape")
+    else:
+        demo_ui.click(
+            find(dialog, Gtk.Button, lambda b: b.has_css_class("close"))[0],
+        )
+    demo_ui.wait_for_no_dialog()
+    assert window.get_mapped()
+    assert has_focus(window.start_button)
+
+
+def test_words_before_the_first_session(ui):
+    dialog = open_words(ui)
+    assert dialog.count_label.get_label() == "0 of 999 words"
+    assert dialog.stack.get_visible_child_name() == "empty"
+    assert dialog.empty_page.get_title() == "No studied words yet"
+    assert dialog.empty_page.get_description() == (
+        "Pick All to see the whole list."
+    )
+    ui.choose(dialog.show_dropdown, "All")
+    wait_for_count(dialog, "999 of 999 words")
+    assert dialog.stack.get_visible_child_name() == "table"
+    cells = {label.get_label() for label in shown_cells(dialog)}
+    assert {"1", "行く", "いく", "go", "New", "-", "0"} <= cells
+    assert "Learning" not in cells
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+
+
+def test_words_filters_stack_in_a_narrow_window(app, demo_ctx, xinput):
+    driver = open_driver(app, demo_ctx, xinput, size=(400, 700))
+    try:
+        dialog = open_words(driver)
+        filters = dialog.search_entry.get_parent()
+        assert filters.get_orientation() == Gtk.Orientation.VERTICAL
+        assert dialog.get_width() <= driver.window.get_width()
+        assert driver.center(dialog.group_dropdown) is not None
+        driver.key("Escape")
+        driver.wait_for_no_dialog()
+    finally:
+        driver.window.destroy()
+        pump(0.1)
 
 
 # ----------------------------------------------------------------------
@@ -1308,6 +1640,25 @@ def test_unexpected_error_is_shown_and_reported(
     monkeypatch.undo()
     ui.click(ui.window.progress_button)
     ui.wait_for_dialog(ui_gtk.ProgressDialog)
+
+
+def test_unreadable_words_show_the_data_folder_problem(ui, monkeypatch):
+    window = ui.window
+
+    def broken() -> list:
+        raise StoreError("the word list can't be read")
+
+    monkeypatch.setattr(window.ctx, "word_rows", broken)
+    ui.click(window.words_button)
+    dialog = ui.wait_for_dialog(Adw.AlertDialog)
+    assert dialog.get_heading() == "Problem with the data folder"
+    assert dialog.get_body() == "the word list can't be read"
+    assert not find(window, ui_gtk.WordsDialog)
+    ui.click(button(dialog, "OK"))
+    ui.wait_for_no_dialog()
+
+    monkeypatch.undo()
+    open_words(ui)
 
 
 def test_failed_save_keeps_the_word_and_the_answer(ui, monkeypatch):
@@ -1551,7 +1902,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import GLib, Gtk
 from seito.app import main
-from seito.ui_gtk import ProgressDialog, SeitoWindow
+from seito.ui_gtk import SeitoWindow
 
 def step():
     windows = [w for w in Gtk.Window.list_toplevels()
@@ -1559,7 +1910,7 @@ def step():
     if not windows:
         return True
     window = windows[0]
-    window.progress_button.emit("clicked")
+    getattr(window, sys.argv[2]).emit("clicked")
     GLib.timeout_add(1500, close, window)
     return False
 
@@ -1581,13 +1932,17 @@ sys.exit(main(["--demo", "--ui", "gtk"]))
 
 
 @pytest.mark.parametrize("dialog_state", ["open", "closed"])
-def test_process_exits_quickly_after_progress_was_opened(
-    tmp_path, dialog_state,
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [("progress_button", "ProgressDialog"), ("words_button", "WordsDialog")],
+)
+def test_process_exits_quickly_after_a_dialog_was_opened(
+    tmp_path, dialog_state, name, kind,
 ):
     script = tmp_path / "close_driver.py"
     script.write_text(CLOSE_DRIVER)
     process = subprocess.Popen(
-        [sys.executable, str(script), dialog_state],
+        [sys.executable, str(script), dialog_state, name],
         cwd=tmp_path,
         env={**os.environ, "PYTHONPATH": str(REPO)},
         stdout=subprocess.PIPE,
@@ -1606,7 +1961,7 @@ def test_process_exits_quickly_after_progress_was_opened(
                 break
         closed_at = time.monotonic()
         assert "closing" in lines, process.stderr.read()
-        expected = "ProgressDialog" if dialog_state == "open" else "NoneType"
+        expected = kind if dialog_state == "open" else "NoneType"
         assert f"dialog {expected}" in lines
         code = process.wait(timeout=10)
         assert time.monotonic() - closed_at < 2.0
@@ -1841,9 +2196,14 @@ def test_screenshots(app, demo_ctx, xinput, theme, fill_screen):
         driver.shot(f"06_progress{suffix}")
         driver.key("Escape")
         driver.wait_for_no_dialog()
+        driver.click(window.words_button)
+        driver.wait_for_dialog(ui_gtk.WordsDialog)
+        driver.shot(f"07_words{suffix}")
+        driver.key("Escape")
+        driver.wait_for_no_dialog()
         driver.click(window.stop_button)
         driver.wait_for_page("results")
-        driver.shot(f"07_results{suffix}")
+        driver.shot(f"08_results{suffix}")
         driver.click(window.continue_button)
         driver.wait_for_page("start")
         driver.click_text(window.mode_checks[Mode.RANGE])
@@ -1851,7 +2211,7 @@ def test_screenshots(app, demo_ctx, xinput, theme, fill_screen):
         driver.fill(window.to_entry, "3")
         driver.key("Return")
         driver.wait_for_dialog(Adw.AlertDialog)
-        driver.shot(f"08_error{suffix}")
+        driver.shot(f"09_error{suffix}")
         driver.key("Escape")
         driver.wait_for_no_dialog()
     finally:

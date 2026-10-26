@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from enum import Enum
 from typing import Any
 
 from seito.srs import Progress, practise, review
@@ -186,6 +187,125 @@ def build_overview(
         difficult=sum(1 for item in known if item.is_difficult),
         accuracy=100 * correct // seen if seen else None,
         categories=tuple(categories),
+    )
+
+
+# ----------------------------------------------------------------------
+# Word list
+# ----------------------------------------------------------------------
+
+
+class Status(str, Enum):
+    """Where a word stands. The word list sorts them in this order."""
+
+    NEW = "new"
+    LEARNING = "learning"
+    DUE = "due"
+    DIFFICULT = "difficult"
+    MASTERED = "mastered"
+
+
+class Show(str, Enum):
+    """Which words the word list shows, by the rules of the Progress tiles.
+
+    A word can fit more than one, such as a difficult word that is due.
+    """
+
+    STUDIED = "studied"
+    DUE = "due"
+    DIFFICULT = "difficult"
+    MASTERED = "mastered"
+    NEW = "new"
+    ALL = "all"
+
+
+@dataclass(frozen=True)
+class WordRow:
+    """One word of the word list. `progress` is None for a word never met."""
+
+    word: Word
+    progress: Progress | None
+    status: Status
+
+    @property
+    def percent(self) -> int | None:
+        """Answers right, rounded down like the Accuracy tile."""
+        if self.progress is None or not self.progress.seen:
+            return None
+        return 100 * self.progress.correct // self.progress.seen
+
+
+def word_status(progress: Progress | None, today: date) -> Status:
+    """The first that fits: new, due, difficult, mastered, else learning."""
+    # is_due is True without a due date, so a word never answered has to be
+    # caught first or it would read as due.
+    if progress is None or (progress.seen == 0 and progress.due is None):
+        return Status.NEW
+    if progress.is_due(today):
+        return Status.DUE
+    if progress.is_difficult:
+        return Status.DIFFICULT
+    if progress.is_mastered:
+        return Status.MASTERED
+    return Status.LEARNING
+
+
+def build_word_rows(
+    words: WordList, store: Store, today: date,
+) -> list[WordRow]:
+    """Every entry in rank order, studied or not.
+
+    The two 何 make one row, under the id that holds the progress.
+    """
+    progress = store.all_progress()
+    studied = _studied_words(words, progress)
+    entries = _unique(studied.get(_entry(word), word) for word in words)
+    rows = []
+    for word in sorted(entries, key=lambda word: word.id):
+        item = progress.get(word.id)
+        rows.append(WordRow(word, item, word_status(item, today)))
+    return rows
+
+
+def word_row_matches(
+    row: WordRow, query: str, show: Show, group: int | None, today: date,
+) -> bool:
+    """Whether the word list shows `row`. A `group` of None is every group.
+
+    The query is looked for in the kanji, the kana and the English, with
+    katakana and full-width text read as in answers. A whole number
+    matches the rank only.
+    """
+    if group is not None and row.word.category != group:
+        return False
+    return _shown(row, show, today) and _matches_query(row.word, query)
+
+
+def _shown(row: WordRow, show: Show, today: date) -> bool:
+    if show is Show.ALL:
+        return True
+    progress = row.progress
+    if progress is None or row.status is Status.NEW:
+        return show is Show.NEW
+    if show is Show.DUE:
+        return progress.is_due(today)
+    if show is Show.DIFFICULT:
+        return progress.is_difficult
+    if show is Show.MASTERED:
+        return progress.is_mastered
+    return show is Show.STUDIED
+
+
+def _matches_query(word: Word, query: str) -> bool:
+    text = normalize(query)
+    if not text:
+        return True
+    if _WHOLE_NUMBER.fullmatch(text):
+        return word.id == int(text)
+    return (
+        text in normalize(word.japanese)
+        or text in normalize(word.kana)
+        or text.casefold() in word.english.casefold()
     )
 
 
@@ -536,11 +656,11 @@ def _plan_srs(
             raise NothingToStudy(
                 f"No reviews are due, and today's {settings.new_per_day} new "
                 "words have been started, drills included. Come back "
-                "tomorrow, or practise a word range."
+                "tomorrow, or practice a word range."
             )
         raise NothingToStudy(
             "No reviews are due and every word in the chosen groups has "
-            "been started. Pick another group or practise a word range."
+            "been started. Pick another group or practice a word range."
         )
     return reviews + fresh, len(fresh), len(reviews)
 

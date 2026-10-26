@@ -34,7 +34,9 @@ from seito.session import (
     Session,
     SessionError,
     Settings,
+    WordRow,
     build_overview,
+    build_word_rows,
     parse_range,
     start_session,
 )
@@ -111,6 +113,10 @@ class AppContext:
         return build_overview(
             self.words, self.store, settings or self.settings, self.today(),
         )
+
+    def word_rows(self) -> list[WordRow]:
+        """Every word with its progress and status. Raises StoreError."""
+        return build_word_rows(self.words, self.store, self.today())
 
     def form_settings(
         self,

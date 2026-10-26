@@ -39,22 +39,25 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QMessageBox,
     QSpinBox,
     QStyle,
     QStyleOptionButton,
     QStyleOptionSpinBox,
+    QTableView,
     QWidget,
 )
 
 from seito import labels, ui_qt
 from seito.paths import DB_NAME
-from seito.session import Settings
+from seito.session import Settings, Status
 from seito.srs import Progress
 from seito.store import Mode, Store, StoreError
 
 REPO = Path(__file__).resolve().parents[1]
 LEFT = Qt.MouseButton.LeftButton
+COLUMN = {title: index for index, title in enumerate(labels.WORD_COLUMNS)}
 NO_MODIFIER = Qt.KeyboardModifier.NoModifier
 QWIDGETSIZE_MAX = (1 << 24) - 1
 
@@ -251,6 +254,11 @@ def test_window_fits_a_small_laptop_screen(demo_window):
     dialog = demo_window.progress_dialog
     assert dialog.minimumSizeHint().height() <= 700
     assert dialog.maximumSize().height() == QWIDGETSIZE_MAX
+    click(demo_window.start_page.words_button)
+    words = demo_window.words_dialog
+    hint = words.minimumSizeHint()
+    assert hint.width() <= 1366 and hint.height() <= 700
+    assert words.maximumSize().height() == QWIDGETSIZE_MAX
 
 
 def test_window_resizes_freely(qapp, window):
@@ -449,12 +457,15 @@ def test_ctrl_w_closes_a_message_and_progress(qapp, window):
     assert not window.isVisible()
 
 
-@pytest.mark.parametrize("opened", ["progress", "message"])
+@pytest.mark.parametrize("opened", ["progress", "words", "message"])
 def test_ctrl_q_closes_everything(qapp, window, opened):
     page = window.start_page
     if opened == "progress":
         click(page.progress_button)
         target = window.progress_dialog
+    elif opened == "words":
+        click(page.words_button)
+        target = window.words_dialog
     else:
         click_text(page.category_boxes[1])
         click(page.start_button)
@@ -462,6 +473,7 @@ def test_ctrl_q_closes_everything(qapp, window, opened):
     shortcut(target, "Ctrl+Q")
     assert not window.isVisible()
     assert window.progress_dialog is None and window.message is None
+    assert window.words_dialog is None
 
 
 def test_no_categories_and_nothing_due(window):
@@ -930,6 +942,412 @@ def test_open_progress_follows_new_sessions(qapp, window, ctx):
 
 
 # ----------------------------------------------------------------------
+# Words dialog
+# ----------------------------------------------------------------------
+
+
+def open_words(window: ui_qt.MainWindow) -> ui_qt.WordsDialog:
+    click(window.start_page.words_button)
+    dialog = window.words_dialog
+    assert dialog is not None and dialog.isVisible()
+    return dialog
+
+
+def shown(dialog: ui_qt.WordsDialog, title: str) -> list[str]:
+    """The `title` column of every row the table shows, top to bottom."""
+    proxy, column = dialog.proxy, COLUMN[title]
+    return [proxy.index(row, column).data() for row in range(proxy.rowCount())]
+
+
+def shown_row(dialog: ui_qt.WordsDialog, row: int) -> dict[str, str]:
+    proxy = dialog.proxy
+    return {
+        title: proxy.index(row, column).data()
+        for title, column in COLUMN.items()
+    }
+
+
+def pick(box: QComboBox, text: str) -> None:
+    assert box.isVisible() and box.isEnabled(), box
+    index = box.findText(text)
+    assert index >= 0, text
+    box.setCurrentIndex(index)
+    QApplication.processEvents()
+
+
+def search(dialog: ui_qt.WordsDialog, text: str) -> None:
+    """Replace the search text, committed the way an input method does."""
+    edit = dialog.search_edit
+    edit.setFocus()
+    edit.selectAll()
+    ime_commit(edit, text)
+
+
+def click_header(table: QTableView, title: str) -> None:
+    header = table.horizontalHeader()
+    column = COLUMN[title]
+    left = header.sectionViewportPosition(column)
+    width = header.sectionSize(column)
+    click(header.viewport(), QPoint(left + width // 2, header.height() // 2))
+
+
+def test_words_button_on_both_pages(window):
+    button = window.start_page.words_button
+    assert button.text() == "Words"
+    assert button.toolTip() == labels.WORDS_TOOLTIP
+    dialog = open_words(window)
+    assert dialog.windowTitle() == "Words"
+    click(dialog.close_button)
+    assert window.words_dialog is None
+    finish_one_session(window)
+    click(window.results_page.words_button)
+    assert window.words_dialog.isVisible()
+
+
+def test_words_opens_once(demo_window):
+    first = open_words(demo_window)
+    click(demo_window.start_page.words_button)
+    demo_window.open_words()
+    assert demo_window.words_dialog is first
+
+
+def test_words_open_on_studied_words_by_rank(demo_window, demo_ctx):
+    dialog = open_words(demo_window)
+    assert dialog.show_box.currentText() == "Studied"
+    assert dialog.group_box.currentText() == "All"
+    assert dialog.search_edit.hasFocus()
+    studied = [
+        str(row.word.id) for row in demo_ctx.word_rows()
+        if row.status is not Status.NEW
+    ]
+    assert len(studied) == demo_ctx.overview().studied > 10
+    assert shown(dialog, "#") == studied
+    assert dialog.count_label.text() == f"{len(studied)} of 999 words"
+    header = dialog.table.horizontalHeader()
+    assert header.sortIndicatorSection() == COLUMN["#"]
+    assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    # Titles and cells left-aligned, as in the GTK version.
+    assert header.defaultAlignment() & Qt.AlignmentFlag.AlignLeft
+
+
+def test_words_before_anything_is_studied(window):
+    dialog = open_words(window)
+    assert dialog.views.currentWidget() is dialog.empty_state
+    assert dialog.empty_label.text() == "No studied words yet"
+    assert dialog.empty_hint.text() == "Pick All to see the whole list."
+    assert dialog.count_label.text() == "0 of 999 words"
+    pick(dialog.show_box, "All")
+    assert dialog.table.isVisible()
+    assert dialog.count_label.text() == "999 of 999 words"
+    assert shown_row(dialog, 0) == {
+        "#": "1", "Word": "行く", "Kana": "いく", "English": "go",
+        "Status": "New", "Accuracy": "-", "Next review": "-", "Gap": "-",
+        "Seen": "0", "Last seen": "-", "Ease": "-",
+    }
+
+
+def test_words_search(window, words):
+    dialog = open_words(window)
+    pick(dialog.show_box, "All")
+    type_into(dialog.search_edit, "42")
+    assert shown(dialog, "#") == ["42"]
+    search(dialog, "４２")
+    assert shown(dialog, "#") == ["42"]
+    search(dialog, "ミル")
+    assert shown(dialog, "Kana") == ["みる"]
+    search(dialog, "見")
+    expected = [str(word.id) for word in words if "見" in word.japanese]
+    assert shown(dialog, "#") == expected and len(expected) > 3
+    type_into(dialog.search_edit, "SEE")
+    english = shown(dialog, "English")
+    assert "see, look at" in english
+    assert all("see" in text.casefold() for text in english)
+
+    type_into(dialog.search_edit, "zzz")
+    assert dialog.views.currentWidget() is dialog.empty_state
+    assert dialog.empty_label.text() == "No matching words"
+    hint = dialog.empty_hint.text()
+    assert hint == "Search by kanji, kana, English or rank."
+    dialog.search_edit.clear()
+    assert dialog.count_label.text() == "999 of 999 words"
+
+
+def test_words_show_follows_the_progress_tiles(demo_window, demo_ctx):
+    dialog = open_words(demo_window)
+    overview = demo_ctx.overview()
+    counts = {
+        "Studied": overview.studied,
+        "Due": overview.due,
+        "Difficult": overview.difficult,
+        "Mastered": overview.mastered,
+        "New": 999 - overview.studied,
+        "All": 999,
+    }
+    assert [dialog.show_box.itemText(i) for i in range(6)] == list(counts)
+    for name, count in counts.items():
+        pick(dialog.show_box, name)
+        assert len(shown(dialog, "#")) == count > 0, name
+        assert dialog.count_label.text() == f"{count} of 999 words"
+    pick(dialog.show_box, "Due")
+    assert set(shown(dialog, "Status")) == {"Due"}
+    assert all(
+        text == "today" or text.endswith("overdue")
+        for text in shown(dialog, "Next review")
+    )
+
+
+def test_words_group_filter(window, words):
+    dialog = open_words(window)
+    pick(dialog.show_box, "All")
+    groups = [dialog.group_box.itemText(i) for i in range(6)]
+    assert groups == [
+        "All", "Beginner", "Elementary", "Intermediate", "Advanced", "Expert",
+    ]
+    pick(dialog.group_box, "Expert")
+    expected = [str(word.id) for word in words if word.category == 5]
+    assert shown(dialog, "#") == expected and len(expected) == 200
+    # Search and group narrow together.
+    search(dialog, "見")
+    assert shown(dialog, "#") == [
+        str(word.id) for word in words
+        if word.category == 5 and "見" in word.japanese
+    ]
+    pick(dialog.show_box, "Mastered")
+    assert dialog.empty_label.text() == "No matching words"
+    assert dialog.empty_hint.text() == "Pick All to see the whole list."
+
+
+def test_words_sort_numbers_as_numbers(demo_window):
+    dialog = open_words(demo_window)
+    pick(dialog.show_box, "All")
+    table = dialog.table
+    header = table.horizontalHeader()
+    click_header(table, "#")
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    ranks = [int(text) for text in shown(dialog, "#")]
+    assert ranks[:3] == [1000, 999, 998]
+    assert ranks == sorted(ranks, reverse=True)
+
+    click_header(table, "Accuracy")
+    assert header.sortIndicatorSection() == COLUMN["Accuracy"]
+    assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    cells = shown(dialog, "Accuracy")
+    answered = [text for text in cells if text != "-"]
+    # New words come last, the rest by percent, ties in rank order.
+    assert cells[len(answered):] == ["-"] * (len(cells) - len(answered))
+    percents = [int(text.split("%")[0]) for text in answered]
+    assert {0, 100} <= set(percents) and len(set(percents)) > 3
+    ranks = [int(text) for text in shown(dialog, "#")[:len(answered)]]
+    pairs = list(zip(percents, ranks, strict=True))
+    assert pairs == sorted(pairs)
+
+    click_header(table, "Accuracy")
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    cells = shown(dialog, "Accuracy")
+    # New words stay last, and ties stay in rank order.
+    assert cells[len(answered):] == ["-"] * (len(cells) - len(answered))
+    percents = [int(text.split("%")[0]) for text in cells[:len(answered)]]
+    ranks = [int(text) for text in shown(dialog, "#")[:len(answered)]]
+    pairs = list(zip(percents, ranks, strict=True))
+    assert pairs == sorted(pairs, key=lambda pair: (-pair[0], pair[1]))
+
+
+def test_words_follow_each_answer(window):
+    dialog = open_words(window)
+    pick(dialog.show_box, "All")
+    click_header(dialog.table, "#")
+    pick(dialog.show_box, "Studied")
+    pick(dialog.group_box, "Beginner")
+    # In the English of both words asked, これ and それ.
+    type_into(dialog.search_edit, "th")
+    start_range(window, 5, 6)
+    session = window.study_page.session
+    first = session.current
+    answer(window, first.kana)
+    # Updated as each answer is saved, with the session still going.
+    assert window.stack.currentWidget() is window.study_page
+    assert window.words_dialog is dialog
+    assert shown(dialog, "#") == [str(first.id)]
+    row = shown_row(dialog, 0)
+    assert row["Status"] == "Learning"
+    assert row["Accuracy"] == "100% (1/0)"
+    assert row["Next review"] == "tomorrow"
+    assert row["Seen"] == "1"
+    assert dialog.count_label.text() == "1 of 999 words"
+
+    second = session.current
+    answer(window, "ちがう")
+    # Search, filters and sort are as they were.
+    ranks = sorted((first.id, second.id), reverse=True)
+    assert shown(dialog, "#") == [str(rank) for rank in ranks]
+    header = dialog.table.horizontalHeader()
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    assert dialog.search_edit.text() == "th"
+    assert dialog.group_box.currentText() == "Beginner"
+    assert dialog.show_box.currentText() == "Studied"
+
+
+def test_words_follow_the_day(window, ctx, clock):
+    tomorrow = clock().date() + timedelta(days=1)
+    ctx.store.save_progress(Progress(
+        word_id=1, interval=1, reps=1, due=tomorrow, seen=1, correct=1,
+    ))
+    dialog = open_words(window)
+    assert shown_row(dialog, 0)["Next review"] == "tomorrow"
+    pick(dialog.show_box, "Due")
+    assert dialog.empty_label.text() == "Nothing due today"
+    clock.advance(hours=15)
+    window._day_ended()
+    assert shown(dialog, "#") == ["1"]
+    row = shown_row(dialog, 0)
+    assert row["Status"] == "Due" and row["Next review"] == "today"
+
+
+def test_words_follow_every_midnight_on_any_page(window, clock):
+    dialog = open_words(window)
+    finish_one_session(window)
+    pick(dialog.show_box, "Due")
+    assert dialog.empty_label.text() == "Nothing due today"
+    clock.advance(hours=15)
+    window._day_ended()
+    assert shown(dialog, "#") == ["1"]
+    # Set again for the next midnight, though Start isn't showing.
+    timer = window._midnight
+    assert timer.isActive()
+    assert timer.interval() == (24 * 3600 + 1) * 1000
+
+
+def test_words_are_read_again_when_activated_on_a_new_day(window, ctx, clock):
+    tomorrow = clock().date() + timedelta(days=1)
+    ctx.store.save_progress(Progress(
+        word_id=1, interval=1, reps=1, due=tomorrow, seen=1, correct=1,
+    ))
+    dialog = open_words(window)
+    dialog.activateWindow()
+    QApplication.processEvents()
+    assert dialog.isActiveWindow()
+    # Asleep past midnight, so the timer hasn't fired yet.
+    clock.advance(days=1)
+    QApplication.sendEvent(dialog, QEvent(QEvent.Type.ActivationChange))
+    row = shown_row(dialog, 0)
+    assert row["Status"] == "Due" and row["Next review"] == "today"
+
+
+def test_words_keep_their_rows_when_a_refresh_fails(
+    window, ctx, monkeypatch,
+):
+    dialog = open_words(window)
+    pick(dialog.show_box, "All")
+    statuses = shown(dialog, "Status")
+
+    def broken():
+        raise StoreError("disk gone")
+
+    monkeypatch.setattr(ctx, "word_rows", broken)
+    start_range(window, 1, 2)
+    answer(window, window.study_page.session.current.kana)
+    assert "disk gone" in message_text(window)
+    assert window.words_dialog is dialog and dialog.isVisible()
+    assert shown(dialog, "Status") == statuses
+    click_ok(window)
+
+
+@pytest.mark.parametrize("close", ["escape", "ctrl+w", "button"])
+def test_words_close_keys(window, close):
+    page = window.start_page
+    dialog = open_words(window)
+    if close == "escape":
+        press(dialog.search_edit, Qt.Key.Key_Escape)
+    elif close == "ctrl+w":
+        shortcut(dialog, "Ctrl+W")
+    else:
+        click(dialog.close_button)
+    assert window.words_dialog is None
+    assert window.isVisible()
+    assert window.focusWidget() is page.start_button
+
+
+def test_enter_in_words_presses_only_a_focused_button(window):
+    dialog = open_words(window)
+    type_into(dialog.search_edit, "go")
+    press(dialog.search_edit, Qt.Key.Key_Return)
+    assert window.words_dialog is dialog
+    dialog.table.setFocus()
+    press(dialog.table, Qt.Key.Key_Return)
+    assert window.words_dialog is dialog
+    dialog.close_button.setFocus()
+    press(dialog.close_button, Qt.Key.Key_Return)
+    assert window.words_dialog is None
+
+
+def test_words_leave_the_window_free(qapp, window):
+    dialog = open_words(window)
+    assert not dialog.isModal()
+    window.close()
+    qapp.processEvents()
+    assert not window.isVisible()
+    assert window.words_dialog is None
+
+
+def test_words_cells_are_read_only(demo_window):
+    dialog = open_words(demo_window)
+    table = dialog.table
+    assert table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
+    index = dialog.proxy.index(0, COLUMN["English"])
+    text = index.data()
+    assert not index.flags() & Qt.ItemFlag.ItemIsEditable
+    rect = table.visualRect(index)
+    QTest.mouseDClick(table.viewport(), LEFT, NO_MODIFIER, rect.center())
+    press(table, Qt.Key.Key_F2)
+    assert table.state() != QAbstractItemView.State.EditingState
+    assert index.data() == text
+
+
+def test_words_status_colors_follow_the_theme(qapp, demo_window):
+    dialog = open_words(demo_window)
+    proxy = dialog.proxy
+
+    def status_color(name: str) -> str | None:
+        row = shown(dialog, "Status").index(name)
+        color = proxy.index(row, COLUMN["Status"]).data(
+            Qt.ItemDataRole.ForegroundRole,
+        )
+        return None if color is None else color.name()
+
+    def assert_colors(dark: bool) -> None:
+        assert status_color("Difficult") == ui_qt.BAD[dark]
+        assert status_color("Mastered") == ui_qt.GOOD[dark]
+        assert status_color("Learning") is None
+        palette = dialog.table.palette()
+        role = QPalette.ColorRole
+        for background in (role.Base, role.AlternateBase):
+            for color in (ui_qt.BAD[dark], ui_qt.GOOD[dark]):
+                assert ui_qt.contrast(color, palette.color(background)) >= 4.5
+
+    assert_colors(dark=False)
+    original = QPalette(qapp.palette())
+    try:
+        qapp.setPalette(dark_palette())
+        qapp.processEvents()
+        assert_colors(dark=True)
+    finally:
+        qapp.setPalette(original)
+        qapp.processEvents()
+    assert_colors(dark=False)
+
+
+def test_unreadable_words_show_a_message(window, ctx, monkeypatch):
+    def broken():
+        raise StoreError("disk gone")
+
+    monkeypatch.setattr(ctx, "word_rows", broken)
+    click(window.start_page.words_button)
+    assert window.words_dialog is None
+    assert "disk gone" in message_text(window)
+    click_ok(window)
+
+
+# ----------------------------------------------------------------------
 # Layout
 # ----------------------------------------------------------------------
 
@@ -1121,7 +1539,7 @@ def test_theme_follows_a_live_switch(window, qapp):
     assert not window.theme.dark
 
 
-def test_check_boxes_are_drawn_in_theme_colours(window, dark):
+def test_check_boxes_are_drawn_in_theme_colors(window, dark):
     box = window.start_page.category_boxes[1]
     option = QStyleOptionButton()
     box.initStyleOption(option)

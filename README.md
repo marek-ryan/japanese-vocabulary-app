@@ -18,6 +18,7 @@ It runs on Linux with GTK 4 and libadwaita, and on Windows with Qt. Progress sta
 - Some prompts fit more than one word: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Any of them counts as right, but if you typed the other one, the asked word comes back until you type it, and its answer stays hidden.
 - Stop ends a session early and keeps the answers so far, as does closing the window.
 - A sound plays for each right and wrong answer, and a new one cuts off the last. Without an audio device Seito stays silent.
+- Words lists every word with its status (new, learning, due, difficult or mastered), accuracy, next review, review gap, times seen, last seen and ease. Search takes kanji, kana, English or a rank, and the list filters by status and group, starting on the words studied so far. Clicking a column header sorts by it.
 - Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, overall accuracy, a chart of each session's success rate over the 60 days up to the latest session, and the full session history. The chart follows the light or dark theme.
 
 ![Progress in dark mode: the counts, success per session marked by kind of session, and the history](images/gtk-dark-progress.png)
@@ -148,9 +149,9 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
     env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-389 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+471 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
-`python scripts/check_buttons.py` clicks through every control of both versions on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
+`python scripts/check_buttons.py` clicks through every control of both versions, apart from the Words window, on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 
 ## Limits
 

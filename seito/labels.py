@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import math
+from datetime import date
+
 from seito.session import (
     AnswerResult,
     CategoryInfo,
     Overview,
     Session,
     SessionSummary,
+    Show,
+    Status,
+    WordRow,
 )
 from seito.srs import DIFFICULT_ACCURACY
 from seito.store import Mode, SessionRecord
-from seito.words import Word, WordList
+from seito.words import CATEGORY_NAMES, Word, WordList, normalize
 
 # Longer than any word in the list, short enough to show in full.
 MAX_ANSWER_LENGTH = 40
@@ -49,6 +55,14 @@ RESULT_ROWS = (
     ("percent", "Accuracy"),
 )
 HISTORY_COLUMNS = ("Finished", "Mode", "Words", "Mistakes", "Success")
+WORD_COLUMNS = (
+    "#", "Word", "Kana", "English", "Status", "Accuracy", "Next review",
+    "Gap", "Seen", "Last seen", "Ease",
+)
+# Which of WORD_COLUMNS hold numbers.
+WORD_NUMERIC = (
+    True, False, False, False, False, True, False, True, True, False, True,
+)
 FEEDBACK_ROWS = (
     ("prompt", "Previous word"),
     ("expected", "Correct answer"),
@@ -70,6 +84,39 @@ CANT_START = "Can't start"
 STORE_PROBLEM = "Problem with the data folder"
 UNEXPECTED = "Something went wrong"
 UNEXPECTED_HINT = "If anything looks wrong now, restart Seito."
+
+WORDS_TITLE = "Words"
+WORDS_TOOLTIP = "Every word with its progress and schedule"
+WORDS_SEARCH_HINT = "Search kanji, kana, English or rank"
+SHOW_TITLE = "Show"
+GROUP_TITLE = "Group"
+# The first of each is what the Words window opens on.
+SHOW_CHOICES = {
+    Show.STUDIED: "Studied",
+    Show.DUE: "Due",
+    Show.DIFFICULT: "Difficult",
+    Show.MASTERED: "Mastered",
+    Show.NEW: "New",
+    Show.ALL: "All",
+}
+GROUP_CHOICES: dict[int | None, str] = {None: "All", **CATEGORY_NAMES}
+STATUS_NAMES = {
+    Status.NEW: "New",
+    Status.LEARNING: "Learning",
+    Status.DUE: "Due",
+    Status.DIFFICULT: "Difficult",
+    Status.MASTERED: "Mastered",
+}
+_NOTHING_SHOWN = {
+    Show.STUDIED: "No studied words yet",
+    Show.DUE: "Nothing due today",
+    Show.DIFFICULT: "No difficult words",
+    Show.MASTERED: "No mastered words yet",
+    Show.NEW: "No new words left",
+    Show.ALL: "No words",
+}
+# Above every number, so a word without a value sorts last.
+_NO_VALUE = math.inf
 
 
 def plural(count: int, noun: str) -> str:
@@ -117,6 +164,111 @@ def history_cells(record: SessionRecord) -> tuple[str, ...]:
     )
 
 
+def word_cells(row: WordRow, today: date) -> tuple[str, ...]:
+    """One word-list row, a cell for each of WORD_COLUMNS.
+
+    A new word has no schedule or accuracy, so those cells show a dash.
+    """
+    word, progress = row.word, row.progress
+    cells = (
+        str(word.id), word.japanese, word.kana, word.english,
+        STATUS_NAMES[row.status],
+    )
+    if progress is None or row.status is Status.NEW:
+        return (*cells, "-", "-", "-", "0", "-", "-")
+    last = progress.last_reviewed
+    return (
+        *cells,
+        accuracy_text(row),
+        next_review_text(progress.due, today),
+        plural(progress.interval, "day"),
+        str(progress.seen),
+        "-" if last is None else last.strftime("%Y-%m-%d"),
+        f"{progress.ease:.1f}",
+    )
+
+
+def accuracy_text(row: WordRow) -> str:
+    """The share right, then right and wrong answers: "80% (4/1)"."""
+    progress, percent = row.progress, row.percent
+    if progress is None or percent is None:
+        return "-"
+    return f"{percent}% ({progress.correct}/{progress.wrong})"
+
+
+def next_review_text(due: date | None, today: date) -> str:
+    """When a studied word comes back, e.g. "tomorrow" or "2 days overdue".
+
+    A word with no due date is due now.
+    """
+    if due is None:
+        return "overdue"
+    days = (due - today).days
+    if days < 0:
+        return f"{plural(-days, 'day')} overdue"
+    if days == 0:
+        return "today"
+    if days == 1:
+        return "tomorrow"
+    return f"in {days} days"
+
+
+def word_sort_keys(row: WordRow) -> tuple[float | str, ...]:
+    """What a row sorts by, a key for each of WORD_COLUMNS.
+
+    Numbers sort as numbers. A new word has no schedule or accuracy, and
+    its blank keys there sort after every value.
+    """
+    word, progress = row.word, row.progress
+    values = (
+        word.id, word.japanese, normalize(word.kana), word.english.casefold(),
+        tuple(Status).index(row.status),
+    )
+    if progress is None or row.status is Status.NEW:
+        blank = _NO_VALUE
+        return (*values, blank, blank, blank, 0, blank, blank)
+    last = progress.last_reviewed
+    return (
+        *values,
+        _NO_VALUE if row.percent is None else row.percent,
+        # No due date means due now, ahead of every dated review.
+        0 if progress.due is None else progress.due.toordinal(),
+        progress.interval,
+        progress.seen,
+        _NO_VALUE if last is None else last.toordinal(),
+        progress.ease,
+    )
+
+
+def compare_word_keys(
+    one: float | str, other: float | str, descending: bool,
+) -> int:
+    """-1, 0 or 1 for two keys of a column, for a table's sort.
+
+    The table turns the result around for a descending sort, so a blank
+    is turned around here first and stays last either way.
+    """
+    if (one == _NO_VALUE) == (other == _NO_VALUE):
+        return (one > other) - (one < other)
+    last = 1 if one == _NO_VALUE else -1
+    return -last if descending else last
+
+
+def words_count_text(shown: int, total: int) -> str:
+    """The line under the Words filters, e.g. "42 of 999 words"."""
+    return f"{shown} of {plural(total, 'word')}"
+
+
+def words_empty_text(
+    query: str, show: Show, group: int | None,
+) -> tuple[str, str]:
+    """Title and hint for a word list with nothing to show."""
+    title = "No matching words" if normalize(query) else _NOTHING_SHOWN[show]
+    if show is Show.ALL and group is None:
+        return title, "Search by kanji, kana, English or rank."
+    return title, "Pick All to see the whole list."
+
+
 def mistakes_text(count: int) -> str:
     return plural(count, "mistake")
 
@@ -150,7 +302,7 @@ def mode_hint(mode: Mode, overview: Overview | None, new_per_day: int) -> str:
         )
     if mode is Mode.RANGE:
         return (
-            "Practise words by frequency rank, both ends included. Only new "
+            "Practice words by frequency rank, both ends included. Only new "
             "or due words move in your schedule."
         )
     count = "" if overview is None else f" ({overview.difficult} right now)"

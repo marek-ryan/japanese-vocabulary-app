@@ -14,7 +14,7 @@ import signal
 import sys
 import traceback
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date
@@ -23,10 +23,14 @@ from types import FrameType, TracebackType
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
+    QAbstractTableModel,
     QEvent,
+    QModelIndex,
+    QObject,
     QPointF,
     QRectF,
     QSize,
+    QSortFilterProxyModel,
     Qt,
     QTimer,
     Signal,
@@ -38,6 +42,7 @@ from PySide6.QtGui import (
     QFontDatabase,
     QGuiApplication,
     QIcon,
+    QKeyEvent,
     QKeySequence,
     QPainter,
     QPalette,
@@ -54,6 +59,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -75,6 +81,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyleOption,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -91,6 +98,10 @@ from seito.session import (
     SessionError,
     SessionSummary,
     Settings,
+    Show,
+    Status,
+    WordRow,
+    word_row_matches,
 )
 from seito.store import Mode, SessionRecord, StoreError
 from seito.words import CATEGORY_NAMES
@@ -454,6 +465,14 @@ def make_button(text: str, *, primary: bool = False) -> QPushButton:
     return button
 
 
+def make_choice_box(items: Iterable[str], name: str) -> QComboBox:
+    """A drop-down list of `items`, the first one picked."""
+    box = QComboBox()
+    box.addItems(list(items))
+    box.setAccessibleName(name)
+    return box
+
+
 def make_card(layout: QLayout) -> QFrame:
     card = QFrame()
     card.setProperty("role", "card")
@@ -657,6 +676,7 @@ class StartPage(QWidget):
 
     start_requested = Signal()
     progress_requested = Signal()
+    words_requested = Signal()
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -757,13 +777,17 @@ class StartPage(QWidget):
         self.scroller = scroller = scroll_area(row)
 
         self.progress_button = make_button("Progress")
+        self.words_button = make_button(labels.WORDS_TITLE)
+        self.words_button.setToolTip(labels.WORDS_TOOLTIP)
         self.start_button = make_button("Start", primary=True)
         self.progress_button.clicked.connect(self.progress_requested)
+        self.words_button.clicked.connect(self.words_requested)
         self.start_button.clicked.connect(self.start_requested)
         actions = QHBoxLayout()
         # The bar lines up with the cards above it.
         actions.setContentsMargins(0, 0, 0, 0)
         actions.addWidget(self.progress_button)
+        actions.addWidget(self.words_button)
         actions.addStretch(1)
         actions.addWidget(self.start_button)
         bar = clamp(actions)
@@ -1057,6 +1081,7 @@ class StudyPage(QWidget):
 class ResultsPage(QWidget):
     continue_requested = Signal()
     progress_requested = Signal()
+    words_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1081,11 +1106,15 @@ class ResultsPage(QWidget):
         grid.setColumnStretch(0, 1)
 
         self.progress_button = make_button("Progress")
+        self.words_button = make_button(labels.WORDS_TITLE)
+        self.words_button.setToolTip(labels.WORDS_TOOLTIP)
         self.continue_button = make_button("Continue", primary=True)
         self.progress_button.clicked.connect(self.progress_requested)
+        self.words_button.clicked.connect(self.words_requested)
         self.continue_button.clicked.connect(self.continue_requested)
         buttons = QHBoxLayout()
         buttons.addWidget(self.progress_button)
+        buttons.addWidget(self.words_button)
         buttons.addStretch(1)
         buttons.addWidget(self.continue_button)
 
@@ -1265,6 +1294,340 @@ class ProgressDialog(QDialog):
 
 
 # ----------------------------------------------------------------------
+# Words dialog
+# ----------------------------------------------------------------------
+
+
+STATUS_COLUMN = labels.WORD_COLUMNS.index("Status")
+ENGLISH_COLUMN = labels.WORD_COLUMNS.index("English")
+# Room around a cell's text, so a column fitted to it doesn't elide.
+CELL_PADDING = 20
+
+
+class WordTableModel(QAbstractTableModel):
+    """The word list as read-only cells, one row per word in rank order.
+
+    SORT_ROLE gives what labels.word_sort_keys() sorts a cell by.
+    """
+
+    SORT_ROLE = Qt.ItemDataRole.UserRole
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.rows: list[WordRow] = []
+        self.cells: list[tuple[str, ...]] = []
+        self.today = date.min
+        self._keys: list[tuple[float | str, ...]] = []
+        self._colors: dict[Status, QColor] = {}
+
+    def set_rows(self, rows: list[WordRow], today: date) -> None:
+        """Show `rows`, changed in place when there are as many as before.
+
+        Unlike a reset, that keeps the view's selection and scroll position,
+        and the view sorts and filters again only the rows that changed:
+        one after an answer.
+        """
+        cells = [labels.word_cells(row, today) for row in rows]
+        keys = [labels.word_sort_keys(row) for row in rows]
+        if not rows or len(rows) != len(self.rows):
+            self.beginResetModel()
+            self.rows, self.cells, self.today = rows, cells, today
+            self._keys = keys
+            self.endResetModel()
+            return
+        # A row's cells also change with the day, as "tomorrow" turns into
+        # "today".
+        changed = [
+            index for index, row in enumerate(rows)
+            if row != self.rows[index] or cells[index] != self.cells[index]
+        ]
+        self.rows, self.cells, self.today = rows, cells, today
+        self._keys = keys
+        if changed:
+            self.dataChanged.emit(
+                self.index(changed[0], 0),
+                self.index(changed[-1], len(labels.WORD_COLUMNS) - 1),
+            )
+
+    def set_theme(self, theme: Theme) -> None:
+        """Color the status of difficult and mastered words for `theme`."""
+        colors = {
+            Status.DIFFICULT: QColor(theme.bad),
+            Status.MASTERED: QColor(theme.good),
+        }
+        if colors == self._colors:
+            return
+        self._colors = colors
+        if self.rows:
+            self.dataChanged.emit(
+                self.index(0, STATUS_COLUMN),
+                self.index(len(self.rows) - 1, STATUS_COLUMN),
+                [Qt.ItemDataRole.ForegroundRole],
+            )
+
+    def rowCount(self, parent: QModelIndex | None = None) -> int:
+        # A flat table: only the invisible root has rows and columns.
+        if parent is not None and parent.isValid():
+            return 0
+        return len(self.rows)
+
+    def columnCount(self, parent: QModelIndex | None = None) -> int:
+        if parent is not None and parent.isValid():
+            return 0
+        return len(labels.WORD_COLUMNS)
+
+    def data(
+        self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> object:
+        row, column = index.row(), index.column()
+        if role == Qt.ItemDataRole.DisplayRole:
+            return self.cells[row][column]
+        if role == self.SORT_ROLE:
+            return self._keys[row][column]
+        if role == Qt.ItemDataRole.ForegroundRole and column == STATUS_COLUMN:
+            return self._colors.get(self.rows[row].status)
+        return None
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> object:
+        if (
+            orientation == Qt.Orientation.Horizontal
+            and role == Qt.ItemDataRole.DisplayRole
+        ):
+            return labels.WORD_COLUMNS[section]
+        return None
+
+
+class WordFilter(QSortFilterProxyModel):
+    """The rows the Words window shows, in the order it shows them."""
+
+    def __init__(
+        self, model: WordTableModel, parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._model = model
+        self._query = ""
+        self._show = Show.ALL
+        self._group: int | None = None
+        self.setSourceModel(model)
+        self.setSortRole(WordTableModel.SORT_ROLE)
+
+    def set_filter(self, query: str, show: Show, group: int | None) -> None:
+        # From Qt 6.10 a filter change goes between these two calls, and
+        # invalidateRowsFilter() warns as deprecated.
+        wrapped = hasattr(self, "endFilterChange")
+        if wrapped:
+            self.beginFilterChange()
+        self._query, self._show, self._group = query, show, group
+        if wrapped:
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self.invalidateRowsFilter()
+
+    def filterAcceptsRow(
+        self, source_row: int, source_parent: QModelIndex,
+    ) -> bool:
+        model = self._model
+        return word_row_matches(
+            model.rows[source_row], self._query, self._show, self._group,
+            model.today,
+        )
+
+    def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
+        role = self.sortRole()
+        descending = self.sortOrder() == Qt.SortOrder.DescendingOrder
+        order = labels.compare_word_keys(
+            left.data(role), right.data(role), descending,
+        )
+        if order:
+            return order < 0
+        # Equal keys stay in rank order either way. Qt's stable sort alone
+        # would leave them in the order of the sort before.
+        if descending:
+            return left.row() > right.row()
+        return left.row() < right.row()
+
+
+class WordsDialog(QDialog):
+    """Every word with its progress and schedule.
+
+    Not modal, like Progress. reload() reads the rows again and keeps the
+    search, the filters and the sort.
+    """
+
+    # Activated on a later day than its rows were read.
+    reload_requested = Signal()
+
+    def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._ctx = ctx
+        self._shows = tuple(labels.SHOW_CHOICES)
+        self._groups = tuple(labels.GROUP_CHOICES)
+        self._widths = [0] * len(labels.WORD_COLUMNS)
+        self.setWindowTitle(labels.WORDS_TITLE)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText(labels.WORDS_SEARCH_HINT)
+        self.search_edit.setAccessibleName("Search")
+        self.search_edit.setClearButtonEnabled(True)
+        self.show_box = make_choice_box(
+            labels.SHOW_CHOICES.values(), labels.SHOW_TITLE,
+        )
+        self.group_box = make_choice_box(
+            labels.GROUP_CHOICES.values(), labels.GROUP_TITLE,
+        )
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        filters.addWidget(self.search_edit, 1)
+        for title, box in (
+            (labels.SHOW_TITLE, self.show_box),
+            (labels.GROUP_TITLE, self.group_box),
+        ):
+            caption = QLabel(title)
+            caption.setBuddy(box)
+            filters.addSpacing(8)
+            filters.addWidget(caption)
+            filters.addWidget(box)
+        self.count_label = make_label("", "muted")
+
+        self.model = WordTableModel(self)
+        self.model.set_theme(Theme.current())
+        self.proxy = WordFilter(self.model, self)
+        self.table = self._make_table()
+        self.empty_label = make_label("", "title", center=True)
+        self.empty_hint = make_label("", "muted", wrap=True, center=True)
+        self.empty_state = QWidget()
+        empty_layout = QVBoxLayout(self.empty_state)
+        empty_layout.addStretch(1)
+        empty_layout.addWidget(self.empty_label)
+        empty_layout.addWidget(self.empty_hint)
+        empty_layout.addStretch(1)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.table)
+        self.views.addWidget(self.empty_state)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.buttons.rejected.connect(self.reject)
+        add_shortcut(self, "Ctrl+W", self.reject)
+        self.close_button = self.buttons.button(
+            QDialogButtonBox.StandardButton.Close
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(12)
+        layout.addLayout(filters)
+        layout.addWidget(self.count_label)
+        layout.addWidget(self.views, 1)
+        layout.addWidget(self.buttons)
+
+        self.search_edit.textChanged.connect(self._filter_changed)
+        self.show_box.currentIndexChanged.connect(self._filter_changed)
+        self.group_box.currentIndexChanged.connect(self._filter_changed)
+        self.proxy.set_filter(*self._chosen_filter())
+        self.reload()
+        self.search_edit.setFocus()
+        fit_to_screen(self, QSize(1080, 720))
+
+    def _make_table(self) -> QTableView:
+        table = QTableView()
+        table.setModel(self.proxy)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows,
+        )
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
+        table.verticalHeader().setVisible(False)
+        table.setMinimumHeight(120)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(
+            ENGLISH_COLUMN, QHeaderView.ResizeMode.Stretch,
+        )
+        # Titles left-aligned like the cells under them, as in the GTK
+        # version.
+        header.setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+        table.setSortingEnabled(True)
+        table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        return table
+
+    def reload(self) -> None:
+        """Read the rows again. Raises StoreError."""
+        self.model.set_rows(self._ctx.word_rows(), self._ctx.today())
+        self._fit_columns()
+        self._show_count()
+
+    def _chosen_filter(self) -> tuple[str, Show, int | None]:
+        return (
+            self.search_edit.text(),
+            self._shows[self.show_box.currentIndex()],
+            self._groups[self.group_box.currentIndex()],
+        )
+
+    def _filter_changed(self) -> None:
+        self.proxy.set_filter(*self._chosen_filter())
+        self._show_count()
+
+    def _show_count(self) -> None:
+        """The line under the filters, or the empty state for no rows."""
+        shown = self.proxy.rowCount()
+        self.count_label.setText(
+            labels.words_count_text(shown, self.model.rowCount()),
+        )
+        if shown:
+            self.views.setCurrentWidget(self.table)
+            return
+        title, hint = labels.words_empty_text(*self._chosen_filter())
+        self.empty_label.setText(title)
+        self.empty_hint.setText(hint)
+        self.views.setCurrentWidget(self.empty_state)
+
+    def _fit_columns(self) -> None:
+        """Widen each column to its longest text.
+
+        resizeColumnsToContents() asks the model for every role of every
+        cell, which takes half a second through Python. Columns only grow,
+        so a width set by hand stays until longer text comes in.
+        """
+        header = self.table.horizontalHeader()
+        metrics = self.table.fontMetrics()
+        for column, fitted in enumerate(self._widths):
+            if column == ENGLISH_COLUMN:
+                continue
+            texts = {cells[column] for cells in self.model.cells}
+            longest = max(map(metrics.horizontalAdvance, texts), default=0)
+            width = max(longest + CELL_PADDING, header.sectionSizeHint(column))
+            if width > fitted:
+                self._widths[column] = width
+                header.resizeSection(column, width)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # QDialog would press Close, its default button, on an Enter in the
+        # search box or the table. A focused button takes Enter itself.
+        if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            super().keyPressEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if is_palette_change(event):
+            self.model.set_theme(Theme.current())
+        elif (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self._ctx.is_new_day(self.model.today)
+        ):
+            # The midnight timer may not count the time the computer slept.
+            self.reload_requested.emit()
+
+
+# ----------------------------------------------------------------------
 # Main window
 # ----------------------------------------------------------------------
 
@@ -1309,6 +1672,7 @@ class MainWindow(QMainWindow):
         self.ctx = ctx
         self.theme: Theme | None = None
         self.progress_dialog: ProgressDialog | None = None
+        self.words_dialog: WordsDialog | None = None
         self.message: QMessageBox | None = None
         self._pending_error: StoreError | None = None
         self._counts_day: date | None = None
@@ -1335,12 +1699,14 @@ class MainWindow(QMainWindow):
 
         self.start_page.start_requested.connect(self.start_session)
         self.start_page.progress_requested.connect(self.open_progress)
+        self.start_page.words_requested.connect(self.open_words)
         self.study_page.answered.connect(self._answer_saved)
         self.study_page.finished.connect(self.show_results)
         self.study_page.stopped_empty.connect(self.show_start)
         self.study_page.failed.connect(self.show_store_error)
         self.results_page.continue_requested.connect(self.show_start)
         self.results_page.progress_requested.connect(self.open_progress)
+        self.results_page.words_requested.connect(self.open_words)
 
         self.apply_theme()
         fit_to_screen(self, QSize(820, 800))
@@ -1378,7 +1744,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self.show_store_error(error))
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        for window in (self.progress_dialog, self.message):
+        for window in (self.progress_dialog, self.words_dialog, self.message):
             if window is not None:
                 window.close()
         # The start page's choices are kept for next time. There is no
@@ -1405,12 +1771,18 @@ class MainWindow(QMainWindow):
                 self._pending_error = error
 
     def _wake_at_midnight(self) -> None:
-        """Read the counts again when the day ends, if Start still shows."""
+        """Bring Start, if it shows, and Words up to date when the day ends."""
         self._midnight.start(self.ctx.next_day_delay() * 1000)
 
     def _day_ended(self) -> None:
         if self.stack.currentWidget() is self.start_page:
             self.refresh_start()
+        else:
+            # Start reads its counts again when it shows. Words can stay
+            # open beside any page.
+            self._wake_at_midnight()
+        # Words that were due tomorrow are due now, whatever page shows.
+        self.reload_words()
 
     def start_session(self) -> None:
         try:
@@ -1431,6 +1803,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.results_page)
         self.results_page.setFocus()
         self.reload_progress()
+        self.reload_words()
 
     def show_start(self) -> None:
         self.refresh_start()
@@ -1468,13 +1841,48 @@ class MainWindow(QMainWindow):
             self.show_store_error(error)
 
     def _answer_saved(self) -> None:
-        # Progress can stay open beside a session.
+        # Progress and Words can stay open beside a session.
         self.reload_progress(counts_only=True)
+        self.reload_words()
 
     def _progress_closed(self) -> None:
         self.progress_dialog = None
-        # The focus would go back to the Progress button, where Enter only
-        # opens Progress again.
+        self._restore_focus()
+
+    def open_words(self) -> None:
+        if self.words_dialog is not None:
+            self.reload_words()
+            self.words_dialog.raise_()
+            self.words_dialog.activateWindow()
+            return
+        try:
+            dialog = WordsDialog(self.ctx, self)
+        except StoreError as error:
+            self.show_store_error(error)
+            return
+        dialog.finished.connect(self._words_closed)
+        dialog.reload_requested.connect(self.reload_words)
+        self.words_dialog = dialog
+        # Not modal, for the same reason as Progress.
+        dialog.show()
+
+    def reload_words(self) -> None:
+        """Bring an open Words window up to date with the schedule."""
+        dialog = self.words_dialog
+        if dialog is None:
+            return
+        try:
+            dialog.reload()
+        except StoreError as error:
+            self.show_store_error(error)
+
+    def _words_closed(self) -> None:
+        self.words_dialog = None
+        self._restore_focus()
+
+    def _restore_focus(self) -> None:
+        # The focus would go back to the button that opened the closed
+        # window, where Enter only opens it again.
         page = self.stack.currentWidget()
         if page is self.start_page:
             self.start_page.start_button.setFocus()

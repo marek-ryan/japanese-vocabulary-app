@@ -10,9 +10,13 @@ from seito.session import (
     NothingToStudy,
     SessionError,
     Settings,
+    Show,
+    Status,
     build_overview,
+    build_word_rows,
     parse_range,
     start_session,
+    word_row_matches,
 )
 from seito.srs import Progress
 from seito.store import Mode, StoreError
@@ -842,3 +846,152 @@ def test_repeated_entry_is_not_new_in_its_group_once_studied(
 def test_overview_ignores_unknown_ids(words, store):
     store.save_progress(learned(5000, date(2026, 1, 1)))
     assert build_overview(words, store, Settings(), date(2026, 10, 6)).due == 0
+
+
+# ----------------------------------------------------------------------
+# Word list
+# ----------------------------------------------------------------------
+
+
+def rows_by_id(words, store, today):
+    return {row.word.id: row for row in build_word_rows(words, store, today)}
+
+
+def shown_ids(rows, today, query="", show=Show.ALL, group=None):
+    return [
+        row.word.id for row in rows
+        if word_row_matches(row, query, show, group, today)
+    ]
+
+
+def test_word_list_starts_with_every_word_new(words, store, clock):
+    rows = build_word_rows(words, store, clock().date())
+    assert len(rows) == len(words) - 1
+    ids = [row.word.id for row in rows]
+    assert ids == sorted(ids)
+    assert all(row.status is Status.NEW for row in rows)
+    assert all(row.progress is None and row.percent is None for row in rows)
+
+
+def test_word_status_takes_the_first_rule_that_fits(words, store, clock):
+    today = clock().date()
+    later = today + timedelta(days=5)
+    store.save_progress(
+        learned(1, today, interval=30, seen=10, correct=2, wrong=8),
+    )
+    store.save_progress(learned(2, today - timedelta(days=3)))
+    store.save_progress(
+        learned(3, later, interval=30, seen=10, correct=6, wrong=4),
+    )
+    store.save_progress(learned(4, later, interval=30))
+    store.save_progress(learned(5, later))
+    store.save_progress(Progress(6))
+    store.save_progress(replace(learned(7, today), due=None))
+    rows = rows_by_id(words, store, today)
+    assert {word_id: rows[word_id].status for word_id in range(1, 9)} == {
+        1: Status.DUE,
+        2: Status.DUE,
+        3: Status.DIFFICULT,
+        4: Status.MASTERED,
+        5: Status.LEARNING,
+        6: Status.NEW,
+        7: Status.DUE,
+        8: Status.NEW,
+    }
+
+
+def test_word_list_shows_the_repeated_entry_once(words, store, clock):
+    first, second = [word.id for word in words if word.japanese == "何"]
+    today = clock().date()
+    rows = rows_by_id(words, store, today)
+    assert first in rows and second not in rows
+    store.save_progress(learned(second, today + timedelta(days=5)))
+    # Still in rank order, with the second 何 where the first was.
+    ids = [row.word.id for row in build_word_rows(words, store, today)]
+    assert ids == sorted(ids)
+    rows = rows_by_id(words, store, today)
+    assert first not in rows
+    assert rows[second].status is Status.LEARNING
+    assert len(rows) == len(words) - 1
+
+
+def test_word_list_ignores_unknown_ids(words, store, clock):
+    store.save_progress(learned(5000, date(2026, 1, 1)))
+    rows = build_word_rows(words, store, clock().date())
+    assert len(rows) == len(words) - 1
+    assert all(row.status is Status.NEW for row in rows)
+
+
+def test_word_row_accuracy_rounds_down_like_the_tile(words, store, clock):
+    today = clock().date()
+    store.save_progress(learned(1, today, seen=3, correct=2, wrong=1))
+    rows = rows_by_id(words, store, today)
+    assert rows[1].percent == 66
+    assert rows[2].percent is None
+
+
+@pytest.mark.parametrize(
+    "query", ["行く", "いく", "イク", "ｲｸ", "  go ", "GO", "ｇｏ"],
+)
+def test_word_search_reads_kanji_kana_and_english(words, store, clock, query):
+    today = clock().date()
+    rows = build_word_rows(words, store, today)
+    assert 1 in shown_ids(rows, today, query)
+    assert 2 not in shown_ids(rows, today, query)
+
+
+def test_word_search_finds_part_of_the_english(words, store, clock):
+    today = clock().date()
+    rows = build_word_rows(words, store, today)
+    assert 2 in shown_ids(rows, today, "LOOK")
+    assert shown_ids(rows, today, "zzz") == []
+    assert len(shown_ids(rows, today, " 　")) == len(rows)
+
+
+def test_word_search_by_rank(words, store, clock):
+    today = clock().date()
+    rows = build_word_rows(words, store, today)
+    assert shown_ids(rows, today, "12") == [12]
+    assert shown_ids(rows, today, "１２") == [12]
+    # The second 何, listed under the first.
+    assert shown_ids(rows, today, "506") == []
+
+
+def test_show_filters_follow_the_progress_tiles(words, store, clock):
+    today = clock().date()
+    later = today + timedelta(days=5)
+    store.save_progress(
+        learned(1, today, interval=30, seen=10, correct=2, wrong=8),
+    )
+    store.save_progress(learned(2, later, seen=10, correct=2, wrong=8))
+    store.save_progress(learned(3, later, interval=30))
+    store.save_progress(learned(4, later))
+    rows = build_word_rows(words, store, today)
+    assert shown_ids(rows, today, show=Show.STUDIED) == [1, 2, 3, 4]
+    assert shown_ids(rows, today, show=Show.DUE) == [1]
+    assert shown_ids(rows, today, show=Show.DIFFICULT) == [1, 2]
+    assert shown_ids(rows, today, show=Show.MASTERED) == [1, 3]
+    new = shown_ids(rows, today, show=Show.NEW)
+    assert len(new) == len(rows) - 4 and new[0] == 5
+    assert len(shown_ids(rows, today, show=Show.ALL)) == len(rows)
+    assert shown_ids(rows, later, show=Show.DUE) == [1, 2, 3, 4]
+
+
+def test_word_never_answered_is_new_not_due(words, store, clock):
+    today = clock().date()
+    store.save_progress(Progress(6))
+    rows = build_word_rows(words, store, today)
+    assert 6 in shown_ids(rows, today, show=Show.NEW)
+    assert shown_ids(rows, today, show=Show.DUE) == []
+    assert shown_ids(rows, today, show=Show.STUDIED) == []
+
+
+def test_group_filter(words, store, clock):
+    today = clock().date()
+    rows = build_word_rows(words, store, today)
+    second = shown_ids(rows, today, group=2)
+    assert (second[0], second[-1], len(second)) == (201, 400, 200)
+    # The second 何 is listed in group 2 with the first.
+    assert len(shown_ids(rows, today, group=3)) == 199
+    assert shown_ids(rows, today, "行く", group=2) == []
+    assert shown_ids(rows, today, "go", Show.NEW, group=1)[0] == 1

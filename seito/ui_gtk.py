@@ -2,9 +2,9 @@
 
 One window holds the start, study and results pages in a Gtk.Stack under
 a shared header bar. Progress opens in an Adw.Dialog with the chart and
-the session history. Signal handlers go through `guarded`, so an error
-ends up in a dialog instead of leaving a button that silently does
-nothing.
+the session history, Words in another with every word and its schedule.
+Signal handlers go through `guarded`, so an error ends up in a dialog
+instead of leaving a button that silently does nothing.
 """
 
 from __future__ import annotations
@@ -43,6 +43,10 @@ from seito.session import (  # noqa: E402
     SessionError,
     SessionSummary,
     Settings,
+    Show,
+    Status,
+    WordRow,
+    word_row_matches,
 )
 from seito.store import Mode, SessionRecord, StoreError  # noqa: E402
 from seito.words import CATEGORY_NAMES  # noqa: E402
@@ -294,6 +298,17 @@ def _value_row(title: str) -> tuple[Adw.ActionRow, Gtk.Label]:
     return row, value
 
 
+def _dropdown(
+    caption: str, choices: dict[Any, str],
+) -> tuple[Gtk.Box, Gtk.DropDown]:
+    """A caption beside a drop-down of `choices`, the first one picked."""
+    dropdown = Gtk.DropDown.new_from_strings(list(choices.values()))
+    box = Gtk.Box(spacing=6)
+    box.append(Gtk.Label(label=caption, mnemonic_widget=dropdown))
+    box.append(dropdown)
+    return box, dropdown
+
+
 class HistoryItem(GObject.Object):
     """One finished session, as an item of the history table's model."""
 
@@ -306,6 +321,31 @@ class HistoryItem(GObject.Object):
 
 # Which of labels.HISTORY_COLUMNS hold numbers.
 HISTORY_NUMERIC = (False, False, True, True, True)
+
+
+class WordItem(GObject.Object):
+    """One word, as an item of the word table's model."""
+
+    __gtype_name__ = "SeitoWordItem"
+
+    def __init__(self, row: WordRow) -> None:
+        super().__init__()
+        self.row = row
+        self.keys = labels.word_sort_keys(row)
+
+
+STATUS_COLUMN = labels.WORD_COLUMNS.index("Status")
+ENGLISH_COLUMN = labels.WORD_COLUMNS.index("English")
+# The statuses that stand out in the table, in libadwaita's text colors.
+STATUS_STYLES = {Status.DIFFICULT: "error", Status.MASTERED: "success"}
+
+
+def _set_status_style(label: Gtk.Label, status: Status) -> None:
+    for style in STATUS_STYLES.values():
+        label.remove_css_class(style)
+    style = STATUS_STYLES.get(status)
+    if style is not None:
+        label.add_css_class(style)
 
 
 class SeitoWindow(Adw.ApplicationWindow):
@@ -327,7 +367,13 @@ class SeitoWindow(Adw.ApplicationWindow):
             label="Progress", tooltip_text="Chart and session history",
         )
         self.progress_button.connect("clicked", self.on_progress_clicked)
+        self.words_button = Gtk.Button(
+            label=labels.WORDS_TITLE, tooltip_text=labels.WORDS_TOOLTIP,
+        )
+        self.words_button.connect("clicked", self.on_words_clicked)
+        # pack_end fills from the right, so Words lands left of Progress.
         header.pack_end(self.progress_button)
+        header.pack_end(self.words_button)
 
         self.stack = Gtk.Stack(
             transition_type=Gtk.StackTransitionType.CROSSFADE,
@@ -850,19 +896,26 @@ class SeitoWindow(Adw.ApplicationWindow):
 
     @guarded
     def on_progress_clicked(self, _button: Gtk.Button) -> None:
+        self._open_dialog(ProgressDialog)
+
+    @guarded
+    def on_words_clicked(self, _button: Gtk.Button) -> None:
+        self._open_dialog(WordsDialog)
+
+    def _open_dialog(self, make: Callable[[SeitoWindow], Adw.Dialog]) -> None:
         # A quick second click lands on the button again while the new
-        # dialog opens, and would stack a second Progress on the first.
+        # dialog opens, and would stack a second dialog on the first.
         if self.get_visible_dialog() is not None:
             return
-        dialog = ProgressDialog(self)
-        dialog.connect("closed", self.on_progress_closed)
+        dialog = make(self)
+        dialog.connect("closed", self.on_header_dialog_closed)
         dialog.present(self)
 
-    def on_progress_closed(self, _dialog: Adw.Dialog) -> None:
+    def on_header_dialog_closed(self, _dialog: Adw.Dialog) -> None:
         """Put the focus back where the page has it when it opens.
 
-        libadwaita returns it to the Progress button, where Enter would
-        only open Progress again.
+        libadwaita returns it to the header button that opened the
+        dialog, where Enter would only open it again.
         """
         page = self.stack.get_visible_child_name()
         if page == "start":
@@ -1111,6 +1164,189 @@ class ProgressDialog(Adw.Dialog):
     def _redraw_chart(self) -> bool:
         self.show_chart()
         return GLib.SOURCE_REMOVE
+
+
+class WordsDialog(Adw.Dialog):
+    """Every word with its progress and schedule, to search and sort."""
+
+    def __init__(self, window: SeitoWindow) -> None:
+        # The minimum size a breakpoint needs, as in ProgressDialog.
+        super().__init__(
+            title=labels.WORDS_TITLE, content_width=960, content_height=720,
+            width_request=360, height_request=294,
+        )
+        self.main_window = window
+        ctx = window.ctx
+        self.today = ctx.today()
+        rows = ctx.word_rows()
+        self.total = len(rows)
+
+        self.search_entry = Gtk.SearchEntry(
+            placeholder_text=labels.WORDS_SEARCH_HINT, hexpand=True,
+        )
+        self.search_entry.connect("search-changed", self.on_filters_changed)
+        # The entry keeps Escape for itself, which would leave the dialog
+        # open while the search has the focus.
+        self.search_entry.connect("stop-search", self.on_stop_search)
+        show_box, self.show_dropdown = _dropdown(
+            labels.SHOW_TITLE, labels.SHOW_CHOICES,
+        )
+        group_box, self.group_dropdown = _dropdown(
+            labels.GROUP_TITLE, labels.GROUP_CHOICES,
+        )
+        filters = Gtk.Box(spacing=12)
+        for widget in (self.search_entry, show_box, group_box):
+            filters.append(widget)
+        for dropdown in (self.show_dropdown, self.group_dropdown):
+            dropdown.connect("notify::selected", self.on_filters_changed)
+        # The search and both drop-downs don't fit side by side on a
+        # phone, so they stack there.
+        narrow = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse("max-width: 560sp"),
+        )
+        vertical = GObject.Value(Gtk.Orientation, Gtk.Orientation.VERTICAL)
+        narrow.add_setter(filters, "orientation", vertical)
+        self.add_breakpoint(narrow)
+
+        self.count_label = Gtk.Label(
+            xalign=0, css_classes=["caption", "seito-muted", "numeric"],
+        )
+        self.empty_page = Adw.StatusPage()
+        self.stack = Gtk.Stack(vexpand=True)
+        self.stack.add_named(self._build_table(rows), "table")
+        self.stack.add_named(self.empty_page, "empty")
+
+        content = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=12,
+            margin_top=12, margin_bottom=18, margin_start=18, margin_end=18,
+        )
+        for widget in (filters, self.count_label, self.stack):
+            content.append(widget)
+        view = Adw.ToolbarView(content=content)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_child(view)
+        self.set_focus(self.search_entry)
+        _close_like_a_window(self, window)
+        self._show_matches()
+
+    def report_error(self, error: BaseException) -> None:
+        self.main_window.report_error(error)
+
+    def _build_table(self, rows: list[WordRow]) -> Gtk.Widget:
+        model = Gio.ListStore(item_type=WordItem)
+        model.splice(0, 0, [WordItem(row) for row in rows])
+        self.filter = Gtk.CustomFilter.new(self._is_shown)
+        self.matches = Gtk.FilterListModel(model=model, filter=self.filter)
+        # Tab moves past the table in one step; the arrows move through it.
+        self.table = Gtk.ColumnView(
+            reorderable=False,
+            tab_behavior=Gtk.ListTabBehavior.ITEM,
+            css_classes=["data-table"],
+        )
+        # The table's sorter follows the column header clicks.
+        ordered = Gtk.SortListModel(
+            model=self.matches, sorter=self.table.get_sorter(),
+        )
+        self.table.set_model(Gtk.NoSelection(model=ordered))
+        for column, (title, numeric) in enumerate(
+            zip(labels.WORD_COLUMNS, labels.WORD_NUMERIC, strict=True),
+        ):
+            factory = Gtk.SignalListItemFactory()
+            factory.connect("setup", self.on_cell_setup, numeric)
+            factory.connect("bind", self.on_cell_bind, column)
+            self.table.append_column(Gtk.ColumnViewColumn(
+                title=title, factory=factory,
+                sorter=Gtk.CustomSorter.new(self._compare_words, column),
+                expand=column == ENGLISH_COLUMN,
+            ))
+        self.table.sort_by_column(
+            self.table.get_columns().get_item(0), Gtk.SortType.ASCENDING,
+        )
+        return Gtk.ScrolledWindow(child=self.table, css_classes=["card"])
+
+    def _compare_words(
+        self, first: WordItem, second: WordItem, column: int,
+    ) -> int:
+        """Order two items by labels.WORD_COLUMNS[column].
+
+        The table turns the result around for a descending sort. Equal
+        keys go by rank either way, so a column sorted before has no say,
+        as in the Qt version.
+        """
+        sorter = self.table.get_sorter()
+        descending = (
+            sorter.get_primary_sort_order() == Gtk.SortType.DESCENDING
+        )
+        order = labels.compare_word_keys(
+            first.keys[column], second.keys[column], descending,
+        )
+        if order:
+            return order
+        one, other = first.row.word.id, second.row.word.id
+        rank = (one > other) - (one < other)
+        return -rank if descending else rank
+
+    def selected_show(self) -> Show:
+        return list(labels.SHOW_CHOICES)[self.show_dropdown.get_selected()]
+
+    def selected_group(self) -> int | None:
+        return list(labels.GROUP_CHOICES)[self.group_dropdown.get_selected()]
+
+    def _is_shown(self, item: WordItem) -> bool:
+        return word_row_matches(
+            item.row, self.search_entry.get_text(), self.selected_show(),
+            self.selected_group(), self.today,
+        )
+
+    def _show_matches(self) -> None:
+        """Count what the filters let through, or say why nothing is."""
+        shown = self.matches.get_n_items()
+        self.count_label.set_label(labels.words_count_text(shown, self.total))
+        if shown:
+            self.stack.set_visible_child_name("table")
+            return
+        title, hint = labels.words_empty_text(
+            self.search_entry.get_text(), self.selected_show(),
+            self.selected_group(),
+        )
+        self.empty_page.set_title(title)
+        self.empty_page.set_description(hint)
+        self.stack.set_visible_child_name("empty")
+
+    @guarded
+    def on_filters_changed(self, *_args: Any) -> None:
+        self.filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._show_matches()
+
+    @guarded
+    def on_stop_search(self, _entry: Gtk.SearchEntry) -> None:
+        self.close()
+
+    @guarded
+    def on_cell_setup(
+        self,
+        _factory: Gtk.SignalListItemFactory,
+        item: Gtk.ListItem,
+        numeric: bool,
+    ) -> None:
+        # Left-aligned like the column titles, which GTK can't align right.
+        label = Gtk.Label(xalign=0)
+        if numeric:
+            label.add_css_class("numeric")
+        item.set_child(label)
+
+    @guarded
+    def on_cell_bind(
+        self,
+        _factory: Gtk.SignalListItemFactory,
+        item: Gtk.ListItem,
+        column: int,
+    ) -> None:
+        row = item.get_item().row
+        label = item.get_child()
+        label.set_label(labels.word_cells(row, self.today)[column])
+        if column == STATUS_COLUMN:
+            _set_status_style(label, row.status)
 
 
 def open_window(app: Adw.Application, ctx: AppContext) -> SeitoWindow:

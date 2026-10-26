@@ -24,7 +24,7 @@ from seito.app import (
 )
 from seito.chart import build_progress_figure
 from seito.paths import DB_NAME, SOUNDS_DIR, platform_data_dir
-from seito.session import InvalidRange, Settings
+from seito.session import InvalidRange, Settings, Show, word_row_matches
 from seito.sounds import Sounds
 from seito.store import Mode, SessionRecord, Store, StoreError
 
@@ -322,6 +322,32 @@ def test_counts_are_stale_on_a_new_day(ctx, clock):
     assert ctx.is_new_day(None)
     clock.advance(days=1)
     assert ctx.is_new_day(today)
+
+
+def test_word_rows_agree_with_the_progress_tiles(demo_ctx):
+    rows = demo_ctx.word_rows()
+    overview = demo_ctx.overview()
+    today = demo_ctx.today()
+
+    def count(show: Show) -> int:
+        return sum(
+            word_row_matches(row, "", show, None, today) for row in rows
+        )
+
+    assert len(rows) == len(demo_ctx.words) - 1
+    assert count(Show.STUDIED) == overview.studied
+    assert count(Show.DUE) == overview.due > 0
+    assert count(Show.DIFFICULT) == overview.difficult
+    assert count(Show.MASTERED) == overview.mastered
+    assert count(Show.NEW) == len(rows) - overview.studied
+    assert count(Show.ALL) == len(rows)
+
+
+def test_word_rows_pass_a_damaged_data_folder_on(ctx, data_dir):
+    data_dir.mkdir()
+    (data_dir / DB_NAME).write_bytes(b"not a database" * 300)
+    with pytest.raises(StoreError):
+        ctx.word_rows()
 
 
 def test_each_data_folder_gets_its_own_app_id(tmp_path):
