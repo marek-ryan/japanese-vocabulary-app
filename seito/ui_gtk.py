@@ -38,6 +38,7 @@ from seito.session import (  # noqa: E402
     MAX_LENGTH,
     MIN_LENGTH,
     AnswerResult,
+    Countdown,
     Overview,
     Session,
     SessionError,
@@ -68,6 +69,8 @@ JAPANESE_FONTS = (
 # Tall enough for the whole start page. On a shorter screen the window gets
 # less and the page scrolls, with Start still in view below it.
 PREFERRED_HEIGHT = 860
+# How often the answer timer's bar moves on, in milliseconds.
+TIMER_TICK = 50
 
 CSS = """
 /* dim-label fades text to about 3.2:1 on the light window. Small print
@@ -78,6 +81,10 @@ CSS = """
 row.seito-option > box.header { min-height: 36px; }
 .seito-answer { font-size: 1.6em; }
 .seito-feedback { padding: 14px 18px; }
+/* The answer timer in its last seconds. */
+progressbar.seito-timer-low > trough > progress {
+  background-color: @error_bg_color;
+}
 .seito-surface-probe { color: @window_bg_color; }
 /* libadwaita fades column headers to about 2:1 contrast. */
 columnview.data-table > header > button > box { color: currentColor; }
@@ -320,7 +327,7 @@ class HistoryItem(GObject.Object):
 
 
 # Which of labels.HISTORY_COLUMNS hold numbers.
-HISTORY_NUMERIC = (False, False, True, True, True)
+HISTORY_NUMERIC = (False, False, True, True, True, True)
 
 
 class WordItem(GObject.Object):
@@ -338,6 +345,11 @@ STATUS_COLUMN = labels.WORD_COLUMNS.index("Status")
 ENGLISH_COLUMN = labels.WORD_COLUMNS.index("English")
 # The statuses that stand out in the table, in libadwaita's text colors.
 STATUS_STYLES = {Status.DIFFICULT: "error", Status.MASTERED: "success"}
+# The feedback heading's color for each labels.answer_state.
+FEEDBACK_STYLES = {
+    "correct": "success", "again": "success",
+    "wrong": "error", "late": "warning",
+}
 
 
 def _set_status_style(label: Gtk.Label, status: Status) -> None:
@@ -359,6 +371,9 @@ class SeitoWindow(Adw.ApplicationWindow):
         self._error_dialog: Adw.AlertDialog | None = None
         self._counts_day: date | None = None
         self._midnight_timer = 0
+        # Time left for the word on screen, in a timed session.
+        self.countdown: Countdown | None = None
+        self._timer_source = 0
         self.set_default_size(720, self._default_height())
 
         self.title_widget = Adw.WindowTitle(title=ctx.title)
@@ -390,6 +405,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         self._show_page("start")
         self.start_button.grab_focus()
         self.connect("notify::is-active", self.on_active_changed)
+        self.connect("notify::visible-dialog", self.on_visible_dialog_changed)
         self.connect("close-request", self.on_close_request)
         # Not "destroy": the pending timer keeps the window alive, so that
         # would never come.
@@ -462,6 +478,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         ):
             self.range_row.add_suffix(widget)
         session_group.add(self.range_row)
+        session_group.add(self._build_timer_row())
 
         self.mode_hint = Gtk.Label(
             xalign=0, wrap=True, margin_top=8,
@@ -489,7 +506,7 @@ class SeitoWindow(Adw.ApplicationWindow):
             child=column, maximum_size=560,
             margin_top=24, margin_bottom=24, margin_start=12, margin_end=12,
         )
-        scroller = Gtk.ScrolledWindow(
+        self.start_scroller = Gtk.ScrolledWindow(
             child=clamp, vexpand=True,
             hscrollbar_policy=Gtk.PolicyType.NEVER,
         )
@@ -506,9 +523,35 @@ class SeitoWindow(Adw.ApplicationWindow):
 
         # The Start button lives in a bar below the scrolled options so it
         # stays in view however small the window is.
-        page = Adw.ToolbarView(content=scroller)
+        page = Adw.ToolbarView(content=self.start_scroller)
         page.add_bottom_bar(bar)
         return page
+
+    def _build_timer_row(self) -> Adw.ActionRow:
+        """The timer's switch, with the time per word beside it.
+
+        As on the option rows, the row is the Tab stop and Space toggles
+        the switch. The time is picked only while the timer is on.
+        """
+        self.timer_dropdown = Gtk.DropDown.new_from_strings(
+            list(labels.TIMER_LEVELS.values()),
+        )
+        self.timer_dropdown.set_valign(Gtk.Align.CENTER)
+        self.timer_dropdown.set_tooltip_text(labels.TIMER_LEVEL_TITLE)
+        self.timer_dropdown.update_property(
+            [Gtk.AccessibleProperty.LABEL], [labels.TIMER_LEVEL_TITLE],
+        )
+        self.timer_switch = Gtk.Switch(
+            valign=Gtk.Align.CENTER, can_focus=False,
+        )
+        self.timer_switch.connect("notify::active", self.on_timer_toggled)
+        self.timer_row = Adw.ActionRow(
+            title=labels.TIMER_TITLE, subtitle=labels.TIMER_HINT,
+            activatable_widget=self.timer_switch,
+        )
+        self.timer_row.add_suffix(self.timer_dropdown)
+        self.timer_row.add_suffix(self.timer_switch)
+        return self.timer_row
 
     def _range_entry(self, name: str) -> Gtk.Entry:
         entry = Gtk.Entry(
@@ -540,6 +583,9 @@ class SeitoWindow(Adw.ApplicationWindow):
             css_classes=["title-1"],
         )
         column.append(self.prompt_label)
+        # Drains over each word's time in a timed session.
+        self.timer_bar = Gtk.ProgressBar(visible=False)
+        column.append(self.timer_bar)
         column.append(Gtk.Label(
             label=labels.PROMPT_HINT, wrap=True,
             justify=Gtk.Justification.CENTER, css_classes=["seito-muted"],
@@ -637,6 +683,11 @@ class SeitoWindow(Adw.ApplicationWindow):
         self.to_entry.set_text(str(settings.range_end))
         for number, check in self.category_checks.items():
             check.set_active(number in settings.categories)
+        self.timer_switch.set_active(settings.timer)
+        self.timer_dropdown.set_selected(
+            list(labels.TIMER_LEVELS).index(settings.timer_level),
+        )
+        self.timer_dropdown.set_sensitive(settings.timer)
         self._update_mode_rows()
 
     def selected_mode(self) -> Mode:
@@ -671,6 +722,10 @@ class SeitoWindow(Adw.ApplicationWindow):
             self.from_entry.get_text(),
             self.to_entry.get_text(),
             strict=strict,
+            timer=self.timer_switch.get_active(),
+            timer_level=list(labels.TIMER_LEVELS)[
+                self.timer_dropdown.get_selected()
+            ],
         )
 
     @guarded
@@ -722,6 +777,8 @@ class SeitoWindow(Adw.ApplicationWindow):
     @guarded
     def on_active_changed(self, _window: Gtk.Window, _pspec: Any) -> None:
         """Bring the start page's counts up to date on a new day."""
+        # The answer timer holds while another window is in front.
+        self._update_timer_pause()
         if (
             self.is_active()
             and self.stack.get_visible_child_name() == "start"
@@ -746,10 +803,15 @@ class SeitoWindow(Adw.ApplicationWindow):
         if self._midnight_timer:
             GLib.source_remove(self._midnight_timer)
             self._midnight_timer = 0
+        self._stop_timer()
 
     @guarded
     def on_mode_toggled(self, _check: Gtk.CheckButton) -> None:
         self._update_mode_rows()
+
+    @guarded
+    def on_timer_toggled(self, switch: Gtk.Switch, _pspec: Any) -> None:
+        self.timer_dropdown.set_sensitive(switch.get_active())
 
     @guarded
     def on_length_changed(self, row: Adw.SpinRow) -> None:
@@ -771,6 +833,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         self.title_widget.set_subtitle(labels.session_title(session))
         self._show_page("study")
         self.answer_entry.grab_focus()
+        self._start_timer(session)
 
     # ------------------------------------------------------------------
     # Study page
@@ -780,7 +843,9 @@ class SeitoWindow(Adw.ApplicationWindow):
         word = session.current
         self.prompt_label.set_label(word.english if word else "")
         self.done_label.set_label(f"{session.done} / {session.total}")
-        self.mistakes_label.set_label(labels.mistakes_text(session.mistakes))
+        self.mistakes_label.set_label(
+            labels.mistakes_text(session.mistakes, session.late),
+        )
         self.progress_bar.set_fraction(
             session.done / session.total if session.total else 0.0
         )
@@ -789,14 +854,15 @@ class SeitoWindow(Adw.ApplicationWindow):
         state = labels.answer_state(result)
         status = self.feedback_status
         status.set_label(labels.verdict(result))
-        status.remove_css_class("success" if state == "wrong" else "error")
-        status.add_css_class("error" if state == "wrong" else "success")
+        for style in set(FEEDBACK_STYLES.values()):
+            status.remove_css_class(style)
+        status.add_css_class(FEEDBACK_STYLES[state])
 
         shown, others = labels.feedback_words(self.ctx.words, result)
         values = self.feedback_values
         values["expected"].set_label(shown.display if shown else "")
         # Large when there is a word to learn from it.
-        if state == "wrong":
+        if state in ("wrong", "late"):
             values["expected"].add_css_class("title-2")
         else:
             values["expected"].remove_css_class("title-2")
@@ -806,7 +872,7 @@ class SeitoWindow(Adw.ApplicationWindow):
             for widget in (values[key], self.feedback_captions[key]):
                 widget.set_visible(visible)
         values["prompt"].set_label(result.word.english)
-        values["answer"].set_label(result.answer)
+        values["answer"].set_label(labels.answer_text(result))
         self.feedback.set_visible(True)
 
     @guarded
@@ -834,7 +900,100 @@ class SeitoWindow(Adw.ApplicationWindow):
             self._show_results(session.summary)
             return
         self._show_current(session)
+        self._restart_countdown()
         self.answer_entry.grab_focus()
+
+    # ------------------------------------------------------------------
+    # Answer timer
+    # ------------------------------------------------------------------
+
+    def _start_timer(self, session: Session) -> None:
+        """Count down every word of a timed session, from its first one."""
+        self._stop_timer()
+        self.countdown = self.ctx.countdown(session)
+        self.timer_bar.set_visible(self.countdown is not None)
+        if self.countdown is None:
+            return
+        self._update_timer_pause()
+        self._restart_countdown()
+        self._timer_source = GLib.timeout_add(TIMER_TICK, self.on_timer_tick)
+
+    def _stop_timer(self) -> None:
+        if self._timer_source:
+            GLib.source_remove(self._timer_source)
+            self._timer_source = 0
+        self.countdown = None
+
+    def _restart_countdown(self) -> None:
+        """Give the word now on screen its full time."""
+        if self.countdown is not None:
+            self.countdown.start()
+            self._show_countdown(self.countdown)
+
+    def _show_countdown(self, countdown: Countdown) -> None:
+        self.timer_bar.set_fraction(countdown.fraction())
+        if countdown.warning():
+            self.timer_bar.add_css_class("seito-timer-low")
+        else:
+            self.timer_bar.remove_css_class("seito-timer-low")
+
+    def _update_timer_pause(self) -> None:
+        """Hold the countdown in the background or under a dialog.
+
+        It goes on with the time it had left once both are over.
+        """
+        countdown = self.countdown
+        if countdown is None:
+            return
+        if self.is_active() and self.get_visible_dialog() is None:
+            countdown.resume()
+        else:
+            countdown.pause()
+
+    @guarded
+    def on_visible_dialog_changed(
+        self, _window: Gtk.Window, _pspec: Any,
+    ) -> None:
+        self._update_timer_pause()
+
+    def on_timer_tick(self) -> bool:
+        """Move the bar on, and time the word out once its time is up.
+
+        Not guarded: a guarded handler returns None, which would remove
+        the timeout. A word that can't be counted late gets its time again.
+        """
+        countdown = self.countdown
+        if countdown is None:
+            self._timer_source = 0
+            return GLib.SOURCE_REMOVE
+        try:
+            # Nothing moves while paused. Time that ran out just before a
+            # dialog opened or the window lost focus waits until it's back.
+            if countdown.running:
+                self._show_countdown(countdown)
+                if countdown.expired():
+                    self._time_out()
+        except Exception as error:
+            countdown.start()
+            self.report_error(error)
+        return GLib.SOURCE_CONTINUE
+
+    def _time_out(self) -> None:
+        """Count the word late, drop what was typed and ask it again later."""
+        entry = self.answer_entry
+        # The input method first, so text still being composed can't come
+        # back once the field is cleared.
+        entry.reset_im_context()
+        entry.set_text("")
+        session = self.session
+        result = None if session is None else self.ctx.time_out(session)
+        if result is None:
+            self._stop_timer()
+            return
+        self._show_feedback(result)
+        self._show_current(session)
+        self._restart_countdown()
+        entry.grab_focus()
 
     @guarded
     def on_stop_clicked(self, _button: Gtk.Button) -> None:
@@ -857,6 +1016,7 @@ class SeitoWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def _show_results(self, summary: SessionSummary) -> None:
+        self._stop_timer()
         title, description = labels.results_text(summary)
         self.results_page.set_title(title)
         self.results_page.set_description(description)
@@ -870,6 +1030,7 @@ class SeitoWindow(Adw.ApplicationWindow):
         self.set_focus(None)
 
     def _show_start(self) -> None:
+        self._stop_timer()
         self.session = None
         self.refresh_start()
         self.title_widget.set_subtitle("")
@@ -907,9 +1068,15 @@ class SeitoWindow(Adw.ApplicationWindow):
         # dialog opens, and would stack a second dialog on the first.
         if self.get_visible_dialog() is not None:
             return
-        dialog = make(self)
-        dialog.connect("closed", self.on_header_dialog_closed)
-        dialog.present(self)
+        # Progress can take a moment to build, which isn't the word's time.
+        if self.countdown is not None:
+            self.countdown.pause()
+        try:
+            dialog = make(self)
+            dialog.connect("closed", self.on_header_dialog_closed)
+            dialog.present(self)
+        finally:
+            self._update_timer_pause()
 
     def on_header_dialog_closed(self, _dialog: Adw.Dialog) -> None:
         """Put the focus back where the page has it when it opens.
@@ -1006,20 +1173,20 @@ class ProgressDialog(Adw.Dialog):
             orientation=Gtk.Orientation.VERTICAL, spacing=18,
             margin_top=12, margin_bottom=18, margin_start=18, margin_end=18,
         )
-        stats, values = _stat_row(labels.PROGRESS_STATS)
-        # Five tiles that don't fit on one line go three and two rather
-        # than four and one. The width is what five tiles need, in sp so
-        # it follows the text size as the tiles do.
+        self.stats, self.stat_values = _stat_row(labels.PROGRESS_STATS)
+        # Six tiles that don't fit on one line go three and three rather
+        # than five and one. The width is what six tiles need, in sp so it
+        # follows the text size as the tiles do.
         narrow = Adw.Breakpoint.new(
-            Adw.BreakpointCondition.parse("max-width: 430sp"),
+            Adw.BreakpointCondition.parse("max-width: 510sp"),
         )
         three = GObject.Value(GObject.TYPE_UINT, 3)
-        narrow.add_setter(stats, "max-children-per-line", three)
+        narrow.add_setter(self.stats, "max-children-per-line", three)
         self.add_breakpoint(narrow)
         numbers = labels.overview_values(overview)
-        for key, label in values.items():
+        for key, label in self.stat_values.items():
             label.set_label(numbers[key])
-        content.append(stats)
+        content.append(self.stats)
 
         if history:
             self.chart_box = Gtk.Box(vexpand=True)

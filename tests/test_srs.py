@@ -7,11 +7,14 @@ from seito.srs import (
     DEFAULT_EASE,
     MAX_INTERVAL,
     MIN_EASE,
+    Outcome,
     Progress,
     next_interval,
-    practise,
+    practice,
     review,
 )
+
+RIGHT, WRONG, LATE = Outcome.RIGHT, Outcome.WRONG, Outcome.LATE
 
 NOW = datetime(2026, 10, 6, 21, 30, 15, 123456)
 
@@ -21,15 +24,15 @@ def answer_streak(results: list[bool], start: datetime = NOW) -> Progress:
     progress = Progress(word_id=1)
     now = start
     for correct in results:
-        progress = review(progress, correct, now)
+        progress = review(progress, RIGHT if correct else WRONG, now)
         now = datetime.combine(progress.due, now.time())
     return progress
 
 
 def test_first_answers_give_1_then_6_days():
-    first = review(Progress(1), True, NOW)
+    first = review(Progress(1), RIGHT, NOW)
     assert (first.interval, first.reps, first.due) == (1, 1, date(2026, 10, 7))
-    second = review(first, True, NOW + timedelta(days=1))
+    second = review(first, RIGHT, NOW + timedelta(days=1))
     assert (second.interval, second.reps) == (6, 2)
     assert second.due == date(2026, 10, 13)
 
@@ -60,11 +63,11 @@ def test_a_right_streak_follows_the_chosen_schedule():
 
 def test_wrong_answer_starts_over():
     learned = answer_streak([True] * 4)
-    missed = review(learned, False, NOW)
+    missed = review(learned, WRONG, NOW)
     assert (missed.interval, missed.reps) == (1, 0)
     assert missed.ease == pytest.approx(DEFAULT_EASE - 0.2)
     assert missed.due == NOW.date() + timedelta(days=1)
-    again = review(missed, True, NOW + timedelta(days=1))
+    again = review(missed, RIGHT, NOW + timedelta(days=1))
     assert again.interval == 1
 
 
@@ -84,7 +87,7 @@ def test_float_noise_does_not_add_a_day():
 
 def test_due_counts_calendar_days():
     late_night = datetime(2026, 10, 6, 23, 59)
-    progress = review(Progress(1), True, late_night)
+    progress = review(Progress(1), RIGHT, late_night)
     assert not progress.is_due(date(2026, 10, 6))
     assert progress.is_due(date(2026, 10, 7))
     morning = datetime(2026, 10, 7, 0, 1)
@@ -92,14 +95,14 @@ def test_due_counts_calendar_days():
 
 
 def test_counters_and_timestamp():
-    progress = review(review(Progress(1), False, NOW), True, NOW)
+    progress = review(review(Progress(1), WRONG, NOW), RIGHT, NOW)
     assert (progress.seen, progress.correct, progress.wrong) == (2, 1, 1)
     assert progress.last_reviewed == NOW.replace(microsecond=0)
 
 
 def test_review_returns_a_new_state():
     start = Progress(1)
-    review(start, True, NOW)
+    review(start, RIGHT, NOW)
     assert start == Progress(1)
 
 
@@ -112,25 +115,25 @@ def test_difficult_and_mastered():
 
 
 def test_introduced_on_first_grade_day_only():
-    first = review(Progress(1), False, NOW)
+    first = review(Progress(1), WRONG, NOW)
     assert first.introduced == NOW.date()
     assert first.introduced_on(NOW.date())
     assert not first.introduced_on(NOW.date() + timedelta(days=1))
-    second = review(first, True, NOW + timedelta(days=1))
+    second = review(first, RIGHT, NOW + timedelta(days=1))
     assert second.introduced == NOW.date()
     assert not second.introduced_on((NOW + timedelta(days=1)).date())
 
 
 def test_practice_on_the_first_day_keeps_the_word_introduced():
-    first = review(Progress(1), False, NOW)
-    practised = practise(first, True)
-    assert practised.introduced_on(NOW.date())
-    assert (practised.seen, practised.correct, practised.wrong) == (2, 1, 1)
+    first = review(Progress(1), WRONG, NOW)
+    practiced = practice(first, RIGHT)
+    assert practiced.introduced_on(NOW.date())
+    assert (practiced.seen, practiced.correct, practiced.wrong) == (2, 1, 1)
 
 
 def test_practice_leaves_the_schedule_alone():
     learned = answer_streak([True] * 3)
-    after = practise(learned, False)
+    after = practice(learned, WRONG)
     assert (after.seen, after.correct, after.wrong) == (4, 3, 1)
     assert replace(
         after, seen=learned.seen, correct=learned.correct, wrong=learned.wrong,
@@ -139,4 +142,35 @@ def test_practice_leaves_the_schedule_alone():
 
 def test_imported_words_are_not_introduced_again():
     imported = Progress(1, interval=1, reps=1, seen=2, correct=1, wrong=1)
-    assert review(imported, True, NOW).introduced is None
+    assert review(imported, RIGHT, NOW).introduced is None
+
+
+def test_late_answer_is_due_tomorrow_and_keeps_ease():
+    learned = answer_streak([True, False, True, True])
+    late = review(learned, LATE, NOW)
+    assert (late.interval, late.reps, late.ease) == (1, 0, learned.ease)
+    assert learned.ease < DEFAULT_EASE
+    assert late.due == NOW.date() + timedelta(days=1)
+    assert late.last_reviewed == NOW.replace(microsecond=0)
+    assert (late.seen, late.correct, late.wrong, late.late) == (
+        learned.seen + 1, learned.correct, learned.wrong, 1,
+    )
+
+
+def test_late_first_answer_introduces_the_word():
+    late = review(Progress(1), LATE, NOW)
+    assert late.introduced_on(NOW.date())
+    assert late.ease == DEFAULT_EASE
+
+
+def test_late_answers_count_against_accuracy():
+    progress = Progress(1, seen=10, correct=6, late=4)
+    assert progress.accuracy == pytest.approx(0.6)
+    assert progress.is_difficult
+
+
+def test_practice_counts_a_late_answer_only():
+    learned = answer_streak([True] * 3)
+    after = practice(learned, LATE)
+    assert (after.seen, after.correct, after.wrong, after.late) == (4, 3, 0, 1)
+    assert replace(after, seen=learned.seen, late=0) == learned

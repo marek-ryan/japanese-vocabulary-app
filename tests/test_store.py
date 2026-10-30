@@ -11,6 +11,8 @@ import pytest
 from seito.paths import DB_NAME, platform_data_dir, resolve_data_dir
 from seito.srs import Progress
 from seito.store import (
+    BACKUP_NAME,
+    SCHEMA_VERSION,
     Mode,
     SessionRecord,
     Store,
@@ -33,7 +35,7 @@ def test_reads_never_create_anything(store, data_dir):
 def test_first_write_creates_folder_and_schema(store, data_dir):
     store.save_progress(Progress(word_id=1))
     assert (data_dir / DB_NAME).is_file()
-    assert store.get_meta("schema_version") == "1"
+    assert store.get_meta("schema_version") == str(SCHEMA_VERSION)
     with closing(sqlite3.connect(data_dir / DB_NAME)) as conn:
         tables = {
             row[0]
@@ -210,7 +212,7 @@ def test_two_windows_creating_one_file(data_dir, monkeypatch):
     second.close()
     with Store(data_dir) as store:
         assert set(store.all_progress()) == {1, 2}
-        assert store.get_meta("schema_version") == "1"
+        assert store.get_meta("schema_version") == str(SCHEMA_VERSION)
 
 
 @pytest.mark.parametrize(
@@ -259,7 +261,7 @@ def test_newer_schema_is_refused_and_left_alone(data_dir):
     path = make_db(
         data_dir,
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        "INSERT INTO meta VALUES ('schema_version', '2');"
+        "INSERT INTO meta VALUES ('schema_version', '3');"
         "CREATE TABLE reviews (id INTEGER PRIMARY KEY);",
     )
     before = digest(path)
@@ -313,7 +315,7 @@ def test_empty_file_gets_the_schema(data_dir):
     (data_dir / DB_NAME).write_bytes(b"")
     store = Store(data_dir)
     store.save_progress(Progress(word_id=1))
-    assert store.get_meta("schema_version") == "1"
+    assert store.get_meta("schema_version") == str(SCHEMA_VERSION)
     store.close()
 
 
@@ -479,3 +481,220 @@ def test_platform_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     assert platform_data_dir() == tmp_path / "local" / "seito"
+
+
+# The schema of Seito 2.0 to 2.x before late answers, as it shipped.
+V1_SCHEMA = """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS progress (
+    word_id       INTEGER PRIMARY KEY,
+    interval      INTEGER NOT NULL DEFAULT 0,
+    reps          INTEGER NOT NULL DEFAULT 0,
+    ease          REAL    NOT NULL DEFAULT 2.5,
+    due           TEXT,
+    last_reviewed TEXT,
+    seen          INTEGER NOT NULL DEFAULT 0,
+    correct       INTEGER NOT NULL DEFAULT 0,
+    wrong         INTEGER NOT NULL DEFAULT 0,
+    introduced    TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id          INTEGER PRIMARY KEY,
+    started     TEXT,
+    finished    TEXT    NOT NULL,
+    mode        TEXT    NOT NULL CHECK (mode IN ('srs', 'range', 'difficult')),
+    range_start INTEGER,
+    range_end   INTEGER,
+    words       INTEGER NOT NULL,
+    answers     INTEGER NOT NULL,
+    mistakes    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value)
+    VALUES ('schema_version', '1');
+COMMIT;
+"""
+V1_ROWS = """
+INSERT INTO progress VALUES
+    (7, 6, 2, 2.3, '2026-10-09', '2026-10-03T20:01:02', 3, 2, 1, '2026-09-26');
+INSERT INTO sessions VALUES
+    (1, '2026-10-03T20:00:00', '2026-10-03T20:10:00', 'srs', NULL, NULL,
+     20, 24, 4);
+INSERT INTO meta VALUES ('settings', '{"mode": "range"}');
+"""
+
+
+def make_v1_db(data_dir: Path, extra: str = "") -> Path:
+    return make_db(data_dir, V1_SCHEMA + V1_ROWS + extra)
+
+
+def columns(path: Path, table: str) -> list[str]:
+    with closing(sqlite3.connect(path)) as conn:
+        return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+
+
+def stored_version(path: Path) -> str:
+    with closing(sqlite3.connect(path)) as conn:
+        return conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+
+
+def test_new_file_is_schema_2_with_late_columns(store, data_dir):
+    store.save_progress(Progress(word_id=1))
+    path = data_dir / DB_NAME
+    assert stored_version(path) == "2"
+    assert columns(path, "progress")[-1] == "late"
+    assert columns(path, "sessions")[-1] == "late"
+    # Nothing to back up on a new file.
+    assert not (data_dir / BACKUP_NAME).exists()
+
+
+def test_late_round_trips(data_dir):
+    saved = Progress(word_id=5, seen=6, correct=2, wrong=1, late=3)
+    record = SessionRecord(
+        finished=FINISHED, mode=Mode.SRS, words=8, answers=12, mistakes=2,
+        late=2,
+    )
+    with Store(data_dir) as first:
+        first.save_progress(saved)
+        record = first.add_session(record)
+    with Store(data_dir) as again:
+        assert again.get_progress(5) == saved
+        assert again.sessions() == [record]
+
+
+def test_v1_file_is_upgraded_in_place(data_dir):
+    path = make_v1_db(data_dir)
+    v1_bytes = path.read_bytes()
+    with Store(data_dir) as store:
+        progress = store.get_progress(7)
+        sessions = store.sessions()
+        assert store.load_settings() == {"mode": "range"}
+    assert progress == Progress(
+        word_id=7, interval=6, reps=2, ease=2.3, due=date(2026, 10, 9),
+        last_reviewed=datetime(2026, 10, 3, 20, 1, 2), seen=3, correct=2,
+        wrong=1, introduced=date(2026, 9, 26), late=0,
+    )
+    assert [(r.id, r.answers, r.mistakes, r.late) for r in sessions] == [
+        (1, 24, 4, 0),
+    ]
+    assert stored_version(path) == "2"
+    assert "late" in columns(path, "progress")
+    assert "late" in columns(path, "sessions")
+    assert (data_dir / BACKUP_NAME).read_bytes() == v1_bytes
+    assert not (data_dir / f"{BACKUP_NAME}.tmp").exists()
+
+
+def test_upgrade_adds_only_missing_columns(data_dir):
+    # As if an upgrade had been cut short after its first column.
+    path = make_v1_db(
+        data_dir,
+        "ALTER TABLE progress ADD COLUMN late INTEGER NOT NULL DEFAULT 0;"
+        "UPDATE progress SET late = 1;",
+    )
+    with Store(data_dir) as store:
+        assert store.get_progress(7).late == 1
+        assert store.sessions()[0].late == 0
+    assert columns(path, "progress").count("late") == 1
+    assert stored_version(path) == "2"
+
+
+def test_second_opener_skips_a_finished_upgrade(data_dir, monkeypatch):
+    path = make_v1_db(data_dir)
+    first, second = Store(data_dir), Store(data_dir)
+    # The second checked the file before the first upgraded it.
+    monkeypatch.setattr(second, "_schema_version", lambda: 1)
+    assert first.get_progress(7).late == 0
+    first.close()
+    (data_dir / BACKUP_NAME).unlink()
+    before = digest(path)
+    assert second.get_progress(7).late == 0
+    second.close()
+    assert digest(path) == before
+    assert not (data_dir / BACKUP_NAME).exists()
+
+
+def test_upgrade_refuses_a_newer_version_found_inside_the_transaction(
+    data_dir, monkeypatch,
+):
+    path = make_v1_db(
+        data_dir,
+        "UPDATE meta SET value = '3' WHERE key = 'schema_version';",
+    )
+    before = digest(path)
+    store = Store(data_dir)
+    # A newer Seito upgraded the file after this one checked it.
+    monkeypatch.setattr(store, "_schema_version", lambda: 1)
+    with pytest.raises(StoreError, match="newer version"):
+        store.all_progress()
+    store.close()
+    assert digest(path) == before
+    assert not (data_dir / BACKUP_NAME).exists()
+
+
+def test_failed_upgrade_leaves_the_v1_file(data_dir, monkeypatch):
+    path = make_v1_db(data_dir)
+    before = digest(path)
+
+    def full_disk(source, target):
+        Path(target).write_bytes(b"half a copy")
+        raise OSError(28, "No space left on device", str(target))
+
+    monkeypatch.setattr("seito.store.shutil.copyfile", full_disk)
+    store = Store(data_dir)
+    with pytest.raises(StoreError, match="Can't upgrade .*No space left"):
+        store.all_progress()
+    store.close()
+    assert digest(path) == before
+    assert stored_version(path) == "1"
+    assert list(data_dir.iterdir()) == [path]
+
+    monkeypatch.undo()
+    with Store(data_dir) as store:
+        assert store.get_progress(7).late == 0
+    assert stored_version(path) == "2"
+
+
+def test_upgrade_that_waits_too_long_leaves_the_other_windows_copy(
+    data_dir, monkeypatch,
+):
+    path = make_v1_db(data_dir)
+    partial = data_dir / f"{BACKUP_NAME}.tmp"
+    connect = sqlite3.connect
+    monkeypatch.setattr(
+        "seito.store.sqlite3.connect",
+        lambda *args, **kwargs: connect(*args, **kwargs, timeout=0),
+    )
+    with closing(connect(path, isolation_level=None)) as other:
+        # Another window holds the write lock and is copying its backup.
+        other.execute("BEGIN IMMEDIATE")
+        partial.write_bytes(b"half a copy")
+        store = Store(data_dir)
+        with pytest.raises(StoreError, match="Can't upgrade .*locked"):
+            store.all_progress()
+        store.close()
+        assert partial.read_bytes() == b"half a copy"
+    assert stored_version(path) == "1"
+
+
+def test_upgrade_replaces_an_old_backup(data_dir):
+    path = make_v1_db(data_dir)
+    v1_bytes = path.read_bytes()
+    (data_dir / BACKUP_NAME).write_bytes(b"an older backup")
+    with Store(data_dir) as store:
+        store.sessions()
+    assert (data_dir / BACKUP_NAME).read_bytes() == v1_bytes
+
+
+def test_correct_answers_leave_out_late():
+    record = SessionRecord(
+        finished=FINISHED, mode=Mode.SRS, words=8, answers=10, mistakes=2,
+        late=3,
+    )
+    assert record.correct_answers == 5
+    assert record.accuracy == 50
+    assert record.percent == 50

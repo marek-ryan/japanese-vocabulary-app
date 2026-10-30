@@ -77,9 +77,11 @@ from seito import ui_gtk  # noqa: E402
 from seito.labels import MAX_ANSWER_LENGTH, word_sort_keys  # noqa: E402
 from seito.paths import DB_NAME  # noqa: E402
 from seito.session import (  # noqa: E402
+    Countdown,
     Settings,
     Show,
     Status,
+    TimerLevel,
     word_row_matches,
 )
 from seito.srs import Progress  # noqa: E402
@@ -633,9 +635,13 @@ def focus_name(window: Gtk.Window) -> str | None:
     if focus is None:
         return None
     if isinstance(focus, Adw.ActionRow):
-        check = focus.get_activatable_widget()
-        if check is not None:
-            return check.get_label()
+        widget = focus.get_activatable_widget()
+        if isinstance(widget, Gtk.CheckButton):
+            return widget.get_label()
+        return focus.get_title()
+    dropdown = focus.get_ancestor(Gtk.DropDown)
+    if dropdown is not None:
+        return dropdown.get_tooltip_text()
     if isinstance(focus, Gtk.Button):
         return focus.get_label()
     if focus.get_ancestor(Adw.SpinRow) is not None:
@@ -658,11 +664,11 @@ def test_tab_goes_through_the_start_page(ui):
     # Each option is one stop, in order, and Tab never gets stuck.
     window = ui.window
     window.progress_button.grab_focus()
-    assert tab_stops(ui, 12) == [
+    assert tab_stops(ui, 13) == [
         "Spaced repetition (SRS)", "Word range", "Difficult words", "length",
-        "Beginner (1-200)", "Elementary (201-400)", "Intermediate (401-600)",
-        "Advanced (601-800)", "Expert (801-1000)", "Start", "Words",
-        "Progress",
+        "Timer", "Beginner (1-200)", "Elementary (201-400)",
+        "Intermediate (401-600)", "Advanced (601-800)", "Expert (801-1000)",
+        "Start", "Words", "Progress",
     ]
     window.start_button.grab_focus()
     assert tab_stops(ui, 3, "Shift_L") == [
@@ -671,9 +677,17 @@ def test_tab_goes_through_the_start_page(ui):
 
     ui.click_text(window.mode_checks[Mode.RANGE])
     window.progress_button.grab_focus()
-    assert tab_stops(ui, 6) == [
+    assert tab_stops(ui, 7) == [
         "Spaced repetition (SRS)", "Word range", "Difficult words",
-        "From", "To", "Start",
+        "From", "To", "Timer", "Start",
+    ]
+
+    # The time per word is a stop only while the timer is on.
+    window.timer_switch.set_active(True)
+    window.progress_button.grab_focus()
+    assert tab_stops(ui, 8) == [
+        "Spaced repetition (SRS)", "Word range", "Difficult words",
+        "From", "To", "Timer", "Time per word", "Start",
     ]
 
 
@@ -775,6 +789,83 @@ def test_closing_with_nothing_changed_writes_nothing(ui, data_dir):
     ui.window.close()
     pump(0.1)
     assert not data_dir.exists()
+
+
+def test_start_page_fits_without_scrolling(ui):
+    # The timer row leaves room for every SRS option at the default size.
+    assert ui.window.selected_mode() is Mode.SRS
+    position = ui.window.start_scroller.get_vadjustment()
+    assert position.get_upper() <= position.get_page_size()
+
+
+def test_timer_level_follows_the_switch(ui):
+    window = ui.window
+    switch, dropdown = window.timer_switch, window.timer_dropdown
+    choices = dropdown.get_model()
+    assert [choices.get_string(index) for index in range(3)] == [
+        "Easy, 15 s", "Medium, 10 s", "Hard, 5 s",
+    ]
+    assert not switch.get_active()
+    assert dropdown.get_selected_item().get_string() == "Medium, 10 s"
+    assert not dropdown.get_sensitive()
+
+    # The row's title toggles the switch, and so does Space on the row.
+    title = find(
+        window.timer_row, Gtk.Label,
+        lambda label: label.get_label() == "Timer",
+    )[0]
+    ui.click(title)
+    assert switch.get_active() and dropdown.get_sensitive()
+    window.timer_row.grab_focus()
+    ui.key("space")
+    pump(0.1)
+    assert not switch.get_active() and not dropdown.get_sensitive()
+    ui.click(switch)
+    assert switch.get_active()
+
+    # Picking a time leaves the switch alone.
+    ui.choose(dropdown, "Hard, 5 s")
+    assert switch.get_active()
+    ui.click(window.start_button)
+    ui.wait_for_page("study")
+    assert window.countdown.seconds == 5
+    assert window.ctx.settings.timer_level is TimerLevel.HARD
+
+
+def test_timer_choice_is_kept_on_close(app, ui):
+    window = ui.window
+    ui.click(window.timer_switch)
+    ui.choose(window.timer_dropdown, "Easy, 15 s")
+    ui.key("q", "Control_L")
+    wait_until(lambda: not window.get_visible(), what="the window to close")
+    saved = Settings.from_dict(window.ctx.store.load_settings())
+    assert saved.timer
+    assert saved.timer_level is TimerLevel.EASY
+
+    again = ui_gtk.SeitoWindow(app, window.ctx)
+    try:
+        assert again.timer_switch.get_active()
+        assert again.timer_dropdown.get_sensitive()
+        chosen = again.timer_dropdown.get_selected_item().get_string()
+        assert chosen == "Easy, 15 s"
+    finally:
+        again.destroy()
+
+
+def test_timer_row_shows_in_every_mode(demo_ui):
+    window = demo_ui.window
+    window.timer_switch.set_active(True)
+    for mode in (Mode.SRS, Mode.RANGE, Mode.DIFFICULT):
+        demo_ui.click_text(window.mode_checks[mode])
+        assert window.timer_row.get_mapped()
+        demo_ui.click(window.start_button)
+        demo_ui.wait_for_page("study")
+        assert window.session.settings.mode is mode
+        assert window.countdown is not None and window.countdown.running
+        assert window.timer_bar.get_mapped()
+        demo_ui.click(window.stop_button)
+        demo_ui.wait_for_page("start")
+        assert window.countdown is None
 
 
 @pytest.mark.parametrize("field", ["from_entry", "to_entry"])
@@ -914,7 +1005,7 @@ def test_answers_with_enter_and_submit(ui):
     }
     assert values == {
         "words": "3", "first_try": "2", "answers": "4", "mistakes": "1",
-        "percent": "75%",
+        "late": "0", "percent": "75%",
     }
     assert [row.answers for row in window.ctx.history()] == [4]
 
@@ -1067,6 +1158,366 @@ def test_stop_before_any_answer_goes_back_to_start(ui):
 
 
 # ----------------------------------------------------------------------
+# Answer timer
+# ----------------------------------------------------------------------
+
+
+def start_timed(ui, first: int, last: int) -> Countdown:
+    """Start a range drill with the timer on and return its countdown."""
+    ui.window.timer_switch.set_active(True)
+    ui.start_range(first, last)
+    countdown = ui.window.countdown
+    assert countdown is not None
+    return countdown
+
+
+def run_out(ui, ticker) -> None:
+    """Let the time for the word on screen run out, then tick."""
+    ticker.advance(ui.window.countdown.remaining())
+    ui.window.on_timer_tick()
+
+
+def test_timer_bar_only_with_the_timer_on(ui, ticker):
+    window = ui.window
+    ui.start_range(1, 5)
+    assert window.countdown is None
+    assert not window.timer_bar.get_visible()
+    assert not window._timer_source
+    ticker.advance(60)
+    pump(0.2)
+    assert window.session.answers == 0
+    ui.click(window.stop_button)
+    ui.wait_for_page("start")
+
+    start_timed(ui, 1, 5)
+    bar = window.timer_bar
+    assert bar.get_mapped() and bar.get_height() > 0
+    assert bar.get_width() == window.progress_bar.get_width()
+    ui.click(window.stop_button)
+    ui.wait_for_page("start")
+    assert window.countdown is None
+    assert not window._timer_source
+
+
+def test_time_out_counts_late_and_asks_again(ui, ticker):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    # An inactive window holds the timer, and no word would ever run out.
+    assert window.is_active()
+    assert countdown.running
+    assert countdown.seconds == 10
+    session = window.session
+    word = session.current
+    ticker.advance(10)
+    # The real tick this time, not one called by hand.
+    wait_until(lambda: session.late == 1, what="the word to time out")
+    status = window.feedback_status
+    assert status.get_label() == "Too slow"
+    assert status.has_css_class("warning")
+    assert not status.has_css_class("error")
+    assert not status.has_css_class("success")
+    values = window.feedback_values
+    assert values["prompt"].get_label() == word.english
+    assert values["expected"].get_label() == word.display
+    assert values["expected"].has_css_class("title-2")
+    assert values["answer"].get_label() == "Nothing sent in time"
+    assert window.mistakes_label.get_label() == "0 mistakes, 1 late"
+    assert window.done_label.get_label() == "0 / 5"
+    assert window.answer_entry.get_text() == ""
+    assert has_focus(window.answer_entry)
+    assert (session.answers, session.mistakes) == (1, 0)
+
+    # Another word comes first, with its full time.
+    assert session.current.id != word.id
+    assert window.prompt_label.get_label() == session.current.english
+    assert countdown.remaining() == 10
+    assert window.timer_bar.get_fraction() == 1.0
+    asked = []
+    while session.current.id != word.id:
+        asked.append(session.current.id)
+        ui.answer(session.current.kana)
+    assert 2 <= len(asked) <= 4
+
+
+def test_time_out_drops_typed_text_and_preedit(ui, ticker):
+    window = ui.window
+    entry = window.answer_entry
+    start_timed(ui, 1, 5)
+    session = window.session
+    entry.grab_focus()
+    ui.x.type_text("abc")
+    # Half a character still in the input method, as mid-conversion.
+    ui.key("u", "Control_L", "Shift_L")
+    for digit in "4ed":
+        ui.key(digit)
+    assert entry.get_text() == "abc"
+    run_out(ui, ticker)
+    assert session.late == 1
+    assert entry.get_text() == ""
+    # Enter would have finished the character into the field.
+    ui.key("Return")
+    pump(0.2)
+    assert entry.get_text() == ""
+    assert session.answers == 1
+
+
+def test_last_word_time_out_comes_straight_back(ui, ticker):
+    window = ui.window
+    countdown = start_timed(ui, 1, 1)
+    session = window.session
+    word = session.current
+    run_out(ui, ticker)
+    assert ui.page() == "study"
+    assert session.current == word
+    assert window.prompt_label.get_label() == word.english
+    assert countdown.running and countdown.remaining() == 10
+    run_out(ui, ticker)
+    assert session.late == 2
+    ui.answer(word.kana)
+    ui.wait_for_page("results")
+    assert window.result_values["late"].get_label() == "2"
+    assert window.countdown is None
+    assert not window._timer_source
+
+
+def test_timer_turns_red_for_the_last_three_seconds(ui, ticker):
+    window = ui.window
+    bar = window.timer_bar
+    start_timed(ui, 1, 5)
+    assert bar.get_fraction() == 1.0
+    assert not bar.has_css_class("seito-timer-low")
+    ticker.advance(6.5)
+    window.on_timer_tick()
+    assert bar.get_fraction() == pytest.approx(0.35)
+    assert not bar.has_css_class("seito-timer-low")
+    ticker.advance(1)
+    window.on_timer_tick()
+    assert bar.has_css_class("seito-timer-low")
+    # The next word starts full again.
+    ui.answer("ちがう")
+    assert bar.get_fraction() == 1.0
+    assert not bar.has_css_class("seito-timer-low")
+
+
+def test_timer_restarts_for_each_word(ui, ticker):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    session = window.session
+    ticker.advance(4)
+    ui.answer(session.current.kana)
+    assert session.done == 1
+    assert countdown.remaining() == 10
+    ticker.advance(4)
+    ui.answer("ちがう")
+    assert session.mistakes == 1
+    assert countdown.remaining() == 10
+    # A blank Enter isn't an answer, so the time runs on.
+    ticker.advance(4)
+    ui.answer("")
+    assert session.answers == 2
+    assert countdown.remaining() == 6
+
+
+def test_enter_before_time_out_answers(ui, ticker):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    session = window.session
+    ticker.advance(9.9)
+    ui.answer(session.current.kana)
+    assert session.done == 1 and session.late == 0
+    assert window.feedback_status.get_label() == "Correct"
+
+    # The time is up, but Enter comes before the tick that would see it.
+    ticker.advance(10)
+    window.answer_entry.set_text(session.current.kana)
+    window.answer_entry.emit("activate")
+    window.on_timer_tick()
+    assert session.done == 2 and session.late == 0
+    assert countdown.remaining() == 10
+
+
+@pytest.mark.parametrize("opened", ["progress", "words", "alert"])
+def test_timer_pauses_while_a_dialog_is_open(ui, ticker, monkeypatch, opened):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    session = window.session
+    ticker.advance(4)
+    if opened == "progress":
+        ui.click(window.progress_button)
+        ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    elif opened == "words":
+        ui.click(window.words_button)
+        ui.wait_for_dialog(ui_gtk.WordsDialog)
+    else:
+        def broken(progress):
+            raise StoreError("disk full")
+
+        monkeypatch.setattr(window.ctx.store, "save_progress", broken)
+        ui.answer(session.current.kana)
+        ui.wait_for_dialog(Adw.AlertDialog)
+    assert countdown.paused
+    ticker.advance(30)
+    window.on_timer_tick()
+    assert session.late == 0
+    assert countdown.remaining() == 6
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+    monkeypatch.undo()
+    assert not countdown.paused
+    assert countdown.remaining() == 6
+    ticker.advance(6)
+    window.on_timer_tick()
+    assert session.late == 1
+
+
+def test_timer_pauses_while_the_window_is_inactive(ui, ticker):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    ticker.advance(3)
+    # No window has the keyboard, as while another app is in front.
+    ui.x.focus(0)
+    wait_until(lambda: not window.is_active(), what="the window to go idle")
+    assert countdown.paused
+    ticker.advance(30)
+    window.on_timer_tick()
+    assert window.session.late == 0
+    ui.x.focus(ui.xid)
+    wait_until(window.is_active, what="the window to be active again")
+    assert not countdown.paused
+    assert countdown.remaining() == 7
+
+
+def test_time_up_as_a_dialog_opens_waits_for_it_to_close(ui, ticker):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    session = window.session
+    word = session.current
+    # The time runs out after one tick, and Words opens before the next.
+    GLib.source_remove(window._timer_source)
+    window._timer_source = 0
+    ticker.advance(10)
+    words = open_words(ui)
+    assert countdown.paused
+    window.on_timer_tick()
+    assert session.late == 0 and session.current == word
+    assert ui.dialog() is words
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+    window.on_timer_tick()
+    assert session.late == 1
+    assert countdown.remaining() == 10
+
+
+def test_opening_a_dialog_takes_none_of_the_words_time(
+    ui, ticker, monkeypatch,
+):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    ticker.advance(4)
+    overview = window.ctx.overview
+
+    def slow_overview():
+        # Reading the counts and drawing the chart can take a while.
+        ticker.advance(3)
+        return overview()
+
+    monkeypatch.setattr(window.ctx, "overview", slow_overview)
+    ui.click(window.progress_button)
+    ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    assert countdown.paused and countdown.remaining() == 6
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+    assert countdown.running and countdown.remaining() == 6
+
+    # A dialog that can't be built gives way to the error, which holds
+    # the time in turn.
+    def broken():
+        ticker.advance(3)
+        raise StoreError("disk full")
+
+    monkeypatch.setattr(window.ctx, "overview", broken)
+    ui.click(window.progress_button)
+    dialog = ui.wait_for_dialog(Adw.AlertDialog)
+    assert countdown.paused and countdown.remaining() == 6
+    ui.click(button(dialog, "OK"))
+    ui.wait_for_no_dialog()
+    assert countdown.running and countdown.remaining() == 6
+
+
+def test_failed_time_out_gives_the_word_its_time_again(
+    ui, ticker, monkeypatch,
+):
+    window = ui.window
+    countdown = start_timed(ui, 1, 5)
+    session = window.session
+    word = session.current
+
+    def broken(progress):
+        raise StoreError("disk full")
+
+    monkeypatch.setattr(window.ctx.store, "save_progress", broken)
+    run_out(ui, ticker)
+    dialog = ui.wait_for_dialog(Adw.AlertDialog)
+    assert "disk full" in dialog.get_body()
+    assert session.current == word and session.late == 0
+    assert countdown.paused and countdown.remaining() == 10
+    monkeypatch.undo()
+    ui.click(button(dialog, "OK"))
+    ui.wait_for_no_dialog()
+    assert countdown.running and countdown.remaining() == 10
+    assert has_focus(window.answer_entry)
+
+
+def test_time_out_requests_the_late_sound(ui, ticker, monkeypatch):
+    played = []
+    sounds = ui.window.ctx.sounds
+    for name in ("play_correct", "play_incorrect", "play_late"):
+        monkeypatch.setattr(
+            sounds, name, lambda name=name: played.append(name),
+        )
+    start_timed(ui, 1, 5)
+    run_out(ui, ticker)
+    assert played == ["play_late"]
+
+
+def test_late_shows_on_results_progress_and_words(ui, ticker):
+    window = ui.window
+    start_timed(ui, 1, 3)
+    session = window.session
+    late = session.current
+    run_out(ui, ticker)
+    while (word := session.current) is not None:
+        ui.answer(word.kana)
+    ui.wait_for_page("results")
+    values = window.result_values
+    assert values["mistakes"].get_label() == "0"
+    assert values["late"].get_label() == "1"
+    # The late answer isn't one of the right ones.
+    assert values["percent"].get_label() == "75%"
+
+    ui.click(window.progress_button)
+    dialog = ui.wait_for_dialog(ui_gtk.ProgressDialog)
+    assert dialog.stat_values["late"].get_label() == "1"
+    cells = [
+        label.get_label() for label in find(dialog.table, Gtk.Label)
+        if label.get_mapped()
+    ]
+    assert cells[-6:] == [
+        window.ctx.history()[0].finished.strftime("%Y-%m-%d %H:%M"),
+        "Range 1-3", "3", "0", "1", "75%",
+    ]
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+
+    words = open_words(ui)
+    ui.x.type_text(str(late.id))
+    wait_for_count(words, "1 of 999 words")
+    assert "0% (0/0/1)" in {label.get_label() for label in shown_cells(words)}
+    ui.key("Escape")
+    ui.wait_for_no_dialog()
+
+
+# ----------------------------------------------------------------------
 # Results page
 # ----------------------------------------------------------------------
 
@@ -1208,7 +1659,7 @@ def test_progress_dialog_with_history(demo_ui):
     assert model.get_n_items() == len(history)
     assert model.get_item(0).record == history[-1]
     assert [c.get_title() for c in table.get_columns()] == [
-        "Finished", "Mode", "Words", "Mistakes", "Success",
+        "Finished", "Mode", "Words", "Mistakes", "Late", "Success",
     ]
     cells = [
         label.get_label() for label in find(table, Gtk.Label)
@@ -1290,6 +1741,29 @@ def test_progress_scrolls_in_a_quarter_screen_window(app, demo_ctx, xinput):
         found, bounds = dialog.table.compute_bounds(dialog)
         assert found
         assert bounds.get_y() + bounds.get_height() <= dialog.get_height()
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+@pytest.mark.parametrize(("width", "rows"), [(None, [6]), (540, [3, 3])])
+def test_progress_tiles_fill_their_rows_evenly(
+    app, demo_ctx, xinput, width, rows,
+):
+    size = None if width is None else (width, 700)
+    driver = open_driver(app, demo_ctx, xinput, size=size)
+    try:
+        driver.click(driver.window.progress_button)
+        dialog = driver.wait_for_dialog(ui_gtk.ProgressDialog)
+        tops: dict[float, int] = {}
+        for tile in find(dialog.stats, Gtk.FlowBoxChild):
+            found, bounds = tile.compute_bounds(dialog.stats)
+            assert found
+            top = bounds.get_y()
+            tops[top] = tops.get(top, 0) + 1
+        assert [tops[top] for top in sorted(tops)] == rows
+        driver.key("Escape")
+        driver.wait_for_no_dialog()
     finally:
         driver.window.destroy()
         pump(0.1)

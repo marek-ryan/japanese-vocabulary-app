@@ -8,12 +8,16 @@ from seito import labels
 from seito.session import (
     MAX_REQUEUE_GAP,
     MIN_REQUEUE_GAP,
+    TIMER_SECONDS,
+    TIMER_WARNING,
+    Countdown,
     InvalidRange,
     NothingToStudy,
     SessionError,
     Settings,
     Show,
     Status,
+    TimerLevel,
     build_overview,
     build_word_rows,
     parse_range,
@@ -761,9 +765,9 @@ def test_difficult_mode_picks_low_accuracy_words(words, store, clock):
     while (word := session.current) is not None:
         results[word.id] = session.submit(word.kana).graded
     assert results == {10: True, 11: False}
-    practised = store.get_progress(11)
-    assert (practised.seen, practised.correct) == (5, 3)
-    assert replace(practised, seen=4, correct=2) == resting
+    practiced = store.get_progress(11)
+    assert (practiced.seen, practiced.correct) == (5, 3)
+    assert replace(practiced, seen=4, correct=2) == resting
 
 
 def test_difficult_mode_takes_the_weakest_first(words, store, clock):
@@ -1031,3 +1035,254 @@ def test_group_filter(words, store, clock):
     assert len(shown_ids(rows, today, group=3)) == 199
     assert shown_ids(rows, today, "行く", group=2) == []
     assert shown_ids(rows, today, "go", Show.NEW, group=1)[0] == 1
+
+
+# ----------------------------------------------------------------------
+# Timer
+# ----------------------------------------------------------------------
+
+
+def test_timer_settings_round_trip():
+    settings = Settings(timer=True, timer_level=TimerLevel.HARD)
+    data = settings.to_dict()
+    assert (data["timer"], data["timer_level"]) == (True, "hard")
+    assert Settings.from_dict(data) == settings
+    assert settings.timer_seconds == 5
+    assert replace(settings, timer=False).timer_seconds is None
+
+
+def test_old_settings_get_timer_off_medium():
+    old = Settings(mode=Mode.RANGE, length=30).to_dict()
+    del old["timer"], old["timer_level"]
+    loaded = Settings.from_dict(old)
+    assert (loaded.timer, loaded.timer_level) == (False, TimerLevel.MEDIUM)
+    assert (loaded.mode, loaded.length) == (Mode.RANGE, 30)
+    assert replace(loaded, timer=True).timer_seconds == 10
+
+
+@pytest.mark.parametrize("value", ["yes", 1, "slow", [1]])
+def test_bad_timer_values_fall_back(value):
+    loaded = Settings.from_dict({"timer": value, "timer_level": value})
+    assert (loaded.timer, loaded.timer_level) == (False, TimerLevel.MEDIUM)
+
+
+def gap_after_time_out(session):
+    """Time the current word out, then count the words asked before it."""
+    word = session.current
+    session.time_out()
+    gap = 0
+    while session.current != word:
+        session.submit(session.current.kana)
+        gap += 1
+    return gap
+
+
+def test_time_out_counts_late_and_requeues(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    word = session.current
+    result = session.time_out()
+    assert result.word == word and result.late
+    assert result.answer == "" and not result.correct
+    assert result.matched is None and not result.borrowed
+    assert result.first_attempt and result.graded and not result.finished
+    assert (session.answers, session.late, session.mistakes) == (1, 1, 0)
+    assert session.done == 0
+    gaps = {
+        gap_after_time_out(begin(words, store, clock, RANGE_1_10, seed))
+        for seed in range(100)
+    }
+    assert gaps == set(range(MIN_REQUEUE_GAP, MAX_REQUEUE_GAP + 1))
+
+
+def test_time_out_on_the_last_word_asks_it_again(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=7, range_end=7)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    assert not session.time_out().finished
+    assert session.current == word and not session.is_finished
+    again = session.time_out()
+    assert again.late and not again.first_attempt
+    assert session.current == word
+    assert session.submit(word.japanese).finished
+    summary = session.summary
+    assert (summary.answers, summary.mistakes, summary.late) == (3, 0, 2)
+    assert (summary.words, summary.first_try) == (1, 0)
+
+
+def test_retry_after_time_out_is_not_graded(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    session.time_out()
+    retry = session.submit(word.kana)
+    assert retry.correct and not retry.first_attempt and not retry.graded
+    assert retry.finished
+    progress = store.get_progress(1)
+    assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 0)
+    assert progress.late == 1
+
+
+def test_time_out_grades_the_first_attempt_late(words, store, clock):
+    today = clock().date()
+    store.save_progress(learned(5, today, interval=15, reps=3, ease=2.3))
+    settings = Settings(mode=Mode.RANGE, range_start=5, range_end=5)
+    session = begin(words, store, clock, settings)
+    assert session.time_out().graded
+    progress = store.get_progress(5)
+    assert (progress.interval, progress.reps, progress.ease) == (1, 0, 2.3)
+    assert progress.due == today + timedelta(days=1)
+    assert (progress.seen, progress.correct, progress.late) == (3, 2, 1)
+
+
+def test_time_out_only_counts_practiced_words(words, store, clock):
+    resting = learned(
+        11, clock().date() + timedelta(days=3), seen=4, correct=2, wrong=2,
+    )
+    store.save_progress(resting)
+    session = begin(words, store, clock, Settings(mode=Mode.DIFFICULT))
+    result = session.time_out()
+    assert result.late and result.first_attempt and not result.graded
+    assert store.get_progress(11) == replace(resting, seen=5, late=1)
+
+
+def test_time_out_after_the_session_ends_does_nothing(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    session.submit(session.current.kana)
+    assert session.time_out() is None
+    assert (session.summary.answers, session.summary.late) == (1, 0)
+    stopped = begin(words, store, clock, RANGE_1_10)
+    stopped.stop()
+    assert stopped.time_out() is None
+    assert stopped.late == 0
+
+
+def test_summary_and_record_count_late(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=3)
+    session = begin(words, store, clock, settings)
+    session.time_out()
+    session.submit("まちがい")
+    answer_all(session)
+    summary = session.summary
+    assert (summary.answers, summary.mistakes, summary.late) == (5, 1, 1)
+    assert (summary.correct_answers, summary.percent) == (3, 60)
+    assert summary.record.late == 1
+    assert summary.record.percent == 60
+    assert store.sessions() == [summary.record]
+
+
+def test_stopped_session_keeps_its_late_count(words, store, clock):
+    session = begin(words, store, clock, RANGE_1_10)
+    session.time_out()
+    summary = session.stop()
+    assert (summary.answers, summary.late, summary.percent) == (1, 1, 0)
+    assert store.sessions()[0].late == 1
+
+
+def test_time_out_store_error_leaves_the_session(
+    words, store, clock, monkeypatch,
+):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=3)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    fail_once(monkeypatch, store, "save_progress")
+    with pytest.raises(StoreError):
+        session.time_out()
+    assert session.current == word
+    assert (session.answers, session.late) == (0, 0)
+    assert store.all_progress() == {}
+    assert session.time_out().first_attempt
+    assert store.get_progress(word.id).late == 1
+
+
+def test_overview_counts_late(words, store, clock):
+    today = clock().date()
+    store.save_progress(learned(1, today, seen=5, correct=3, late=2))
+    store.save_progress(learned(2, today, seen=4, correct=3, late=1))
+    overview = build_overview(words, store, Settings(), today)
+    assert overview.late == 3
+    # Late answers aren't right ones: 6 of 9.
+    assert overview.accuracy == 66
+    assert overview.difficult == 1
+
+
+def test_countdown_runs_and_expires(ticker):
+    countdown = Countdown(10, ticker)
+    assert not countdown.running and not countdown.expired()
+    assert countdown.fraction() == 1.0
+    countdown.start()
+    assert countdown.running and not countdown.paused
+    ticker.advance(4)
+    assert countdown.remaining() == 6
+    assert countdown.fraction() == pytest.approx(0.6)
+    assert not countdown.expired()
+    ticker.advance(6)
+    assert countdown.expired()
+    ticker.advance(5)
+    assert (countdown.remaining(), countdown.fraction()) == (0, 0)
+    countdown.start()
+    assert countdown.remaining() == 10 and not countdown.expired()
+
+
+def test_countdown_pause_excludes_paused_time(ticker):
+    countdown = Countdown(10, ticker)
+    countdown.start()
+    ticker.advance(3)
+    countdown.pause()
+    countdown.pause()
+    assert countdown.paused and not countdown.running
+    ticker.advance(100)
+    assert countdown.remaining() == 7 and not countdown.expired()
+    countdown.resume()
+    countdown.resume()
+    assert countdown.running
+    ticker.advance(2)
+    assert countdown.remaining() == 5
+    ticker.advance(5)
+    assert countdown.expired()
+
+
+def test_countdown_start_keeps_paused_state(ticker):
+    countdown = Countdown(5, ticker)
+    countdown.pause()
+    countdown.start()
+    assert countdown.paused and not countdown.running
+    ticker.advance(60)
+    assert countdown.remaining() == 5
+    countdown.resume()
+    ticker.advance(1)
+    assert countdown.remaining() == 4
+    # Paused part way, a new word waits with its full time.
+    countdown.pause()
+    countdown.start()
+    ticker.advance(60)
+    assert countdown.paused and countdown.remaining() == 5
+
+
+def test_countdown_warns_in_the_last_three_seconds(ticker):
+    assert TIMER_WARNING == 3
+    countdown = Countdown(TIMER_SECONDS[TimerLevel.HARD], ticker)
+    assert not countdown.warning()
+    countdown.start()
+    ticker.advance(1.5)
+    assert not countdown.warning()
+    ticker.advance(0.5)
+    assert countdown.warning()
+    ticker.advance(10)
+    assert countdown.warning() and countdown.expired()
+
+
+def test_countdown_stop(ticker):
+    countdown = Countdown(10, ticker)
+    countdown.start()
+    ticker.advance(10)
+    assert countdown.expired()
+    countdown.stop()
+    assert not countdown.running and not countdown.expired()
+    assert not countdown.warning()
+    assert (countdown.remaining(), countdown.fraction()) == (10, 1.0)
+    # Resuming doesn't start it.
+    countdown.pause()
+    countdown.resume()
+    ticker.advance(20)
+    assert countdown.remaining() == 10 and not countdown.running

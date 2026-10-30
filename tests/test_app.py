@@ -1,9 +1,13 @@
 import os
+import random
 import signal
 import socket
 import subprocess
 import sys
 import types
+import wave
+from array import array
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -24,8 +28,14 @@ from seito.app import (
 )
 from seito.chart import build_progress_figure
 from seito.paths import DB_NAME, SOUNDS_DIR, platform_data_dir
-from seito.session import InvalidRange, Settings, Show, word_row_matches
-from seito.sounds import Sounds
+from seito.session import (
+    InvalidRange,
+    Settings,
+    Show,
+    TimerLevel,
+    word_row_matches,
+)
+from seito.sounds import LATE_FILE, Sounds
 from seito.store import Mode, SessionRecord, Store, StoreError
 
 REPO = Path(__file__).resolve().parents[1]
@@ -301,6 +311,47 @@ def test_a_bad_range_can_keep_the_saved_one(ctx):
     assert (settings.range_start, settings.range_end) == (3, 9)
 
 
+def test_form_settings_keeps_or_sets_the_timer(ctx):
+    ctx.settings = Settings(timer=True, timer_level=TimerLevel.HARD)
+    kept = ctx.form_settings(Mode.SRS, 20, [1], "", "")
+    assert (kept.timer, kept.timer_level) == (True, TimerLevel.HARD)
+    changed = ctx.form_settings(
+        Mode.DIFFICULT, 20, [1], "", "",
+        timer=False, timer_level=TimerLevel.EASY,
+    )
+    assert (changed.timer, changed.timer_level) == (False, TimerLevel.EASY)
+
+
+TIMED_RANGE = Settings(mode=Mode.RANGE, range_start=1, range_end=3, timer=True)
+
+
+def test_countdown_only_with_the_timer_on(ctx, ticker):
+    untimed = ctx.start_session(replace(TIMED_RANGE, timer=False))
+    assert ctx.countdown(untimed) is None
+    countdown = ctx.countdown(ctx.start_session(TIMED_RANGE))
+    assert countdown.seconds == 10
+    countdown.start()
+    ticker.advance(4)
+    assert countdown.remaining() == 6
+    hard = replace(TIMED_RANGE, timer_level=TimerLevel.HARD)
+    assert ctx.countdown(ctx.start_session(hard)).seconds == 5
+
+
+def test_time_out_plays_the_late_sound(ctx, monkeypatch):
+    played = []
+    for name in ("play_correct", "play_incorrect", "play_late"):
+        monkeypatch.setattr(
+            ctx.sounds, name, lambda name=name: played.append(name),
+        )
+    session = ctx.start_session(TIMED_RANGE)
+    result = ctx.time_out(session)
+    assert result.late and session.late == 1
+    assert played == ["play_late"]
+    session.stop()
+    assert ctx.time_out(session) is None
+    assert played == ["play_late"]
+
+
 def test_settings_are_remembered_only_when_changed(ctx, data_dir):
     ctx.remember_settings(Settings())
     assert not data_dir.exists()
@@ -456,6 +507,31 @@ def test_demo_history_looks_real(store, words):
     progress = store.all_progress()
     assert len(progress) >= 50
     assert any(item.interval >= 6 for item in progress.values())
+
+
+def test_demo_has_late_answers(store, words):
+    today = date(2026, 10, 6)
+    seed_demo(store, words, today=today)
+    sessions = store.sessions()
+    timed = sessions[-2:]
+    assert [record.mode for record in timed] == [Mode.DIFFICULT, Mode.RANGE]
+    assert all(record.late > 0 for record in timed)
+    assert all(record.late == 0 for record in sessions[:-2])
+    assert timed[-1].finished.date() == today - timedelta(days=1)
+    assert any(item.late for item in store.all_progress().values())
+
+
+def test_demo_main_history_is_unchanged(words, tmp_path):
+    today = date(2026, 10, 6)
+    with Store(tmp_path / "main") as alone:
+        with alone.transaction():
+            app._seed_history(alone, words, today, 28, random.Random(2026))
+        expected = alone.sessions()
+    with Store(tmp_path / "full") as full:
+        seed_demo(full, words, today=today)
+        sessions = full.sessions()
+    assert len(sessions) == len(expected) + 2
+    assert sessions[:len(expected)] == expected
 
 
 def test_closing_mid_session_saves_it(fake_ui, tmp_path):
@@ -674,7 +750,30 @@ def test_chart_uses_the_interface_font_when_matplotlib_has_it(caplog):
 
 def test_sound_files_are_in_the_package():
     names = {path.name for path in SOUNDS_DIR.iterdir()}
-    assert {"correct.mp3", "incorrect.mp3"} <= names
+    assert {"correct.mp3", "incorrect.mp3", "late.wav"} <= names
+
+
+def test_sounds_load_the_late_file(tmp_path):
+    (tmp_path / LATE_FILE).write_bytes((SOUNDS_DIR / LATE_FILE).read_bytes())
+    # The other two are missing, so only the late sound can make it usable.
+    sounds = Sounds(directory=tmp_path)
+    try:
+        assert sounds.available
+        sounds.play_late()
+    finally:
+        sounds.close()
+
+
+def test_late_sound_is_quiet_16_bit_wav():
+    with wave.open(str(SOUNDS_DIR / LATE_FILE)) as sound:
+        assert sound.getnchannels() == 1
+        assert sound.getframerate() == 11025
+        assert sound.getsampwidth() == 2
+        samples = array("h", sound.readframes(sound.getnframes()))
+    if sys.byteorder == "big":
+        samples.byteswap()
+    # About -10 dBFS, quieted to match incorrect.mp3.
+    assert max(abs(sample) for sample in samples) <= 0.35 * 32768
 
 
 def test_sounds_play_on_the_dummy_driver():
@@ -683,6 +782,7 @@ def test_sounds_play_on_the_dummy_driver():
         assert sounds.available
         sounds.play_correct()
         sounds.play_incorrect()
+        sounds.play_late()
     finally:
         sounds.close()
 
@@ -691,7 +791,7 @@ def test_missing_audio_device_is_not_fatal():
     result = run_python(
         "from seito.sounds import Sounds\n"
         "s = Sounds()\n"
-        "s.play_correct(); s.play_incorrect(); s.close()\n"
+        "s.play_correct(); s.play_incorrect(); s.play_late(); s.close()\n"
         "print(s.available)",
         SDL_AUDIODRIVER="nosuchdriver",
     )

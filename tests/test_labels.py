@@ -4,8 +4,18 @@ from functools import cmp_to_key
 import pytest
 
 from seito import labels
-from seito.session import Show, Status, WordRow, word_status
+from seito.session import (
+    AnswerResult,
+    Overview,
+    SessionSummary,
+    Show,
+    Status,
+    TimerLevel,
+    WordRow,
+    word_status,
+)
 from seito.srs import Progress
+from seito.store import Mode, SessionRecord
 
 TODAY = date(2026, 10, 6)
 
@@ -196,3 +206,83 @@ def test_empty_word_list_says_how_to_see_more():
         "No matching words", "Search by kanji, kana, English or rank.",
     )
     assert labels.words_empty_text("zzz", Show.ALL, 3)[1] == widen
+
+
+def test_timer_levels_in_order():
+    assert list(labels.TIMER_LEVELS) == list(TimerLevel)
+    assert list(labels.TIMER_LEVELS.values()) == [
+        "Easy, 15 s", "Medium, 10 s", "Hard, 5 s",
+    ]
+
+
+def answer(words, **fields):
+    word = words.get(1)
+    values = {
+        "word": word, "answer": "いく", "correct": True, "matched": word,
+        "first_attempt": True, "graded": True, "borrowed": False,
+        "finished": False,
+    }
+    return AnswerResult(**{**values, **fields})
+
+
+def test_late_answer_texts(words):
+    late = answer(words, answer="", correct=False, matched=None, late=True)
+    assert labels.answer_state(late) == "late"
+    assert labels.verdict(late) == labels.LATE_VERDICT == "Too slow"
+    assert labels.answer_text(late) == labels.LATE_ANSWER
+    shown, _ = labels.feedback_words(words, late)
+    assert shown == words.get(1)
+
+
+def test_answer_states_without_the_timer(words):
+    right = answer(words)
+    wrong = answer(words, answer="いいえ", correct=False, matched=None)
+    assert [labels.answer_state(item) for item in (right, wrong)] == [
+        "correct", "wrong",
+    ]
+    assert [labels.verdict(item) for item in (right, wrong)] == [
+        "Correct", "Wrong",
+    ]
+    assert labels.answer_text(wrong) == "いいえ"
+
+
+def test_late_on_results_and_history():
+    record = SessionRecord(
+        finished=datetime(2026, 10, 6, 20, 15), mode=Mode.SRS, words=8,
+        answers=10, mistakes=2, late=3,
+    )
+    summary = SessionSummary(
+        mode=Mode.SRS, total=8, words=8, answers=10, mistakes=2,
+        first_try=5, completed=True, record=record, late=3,
+    )
+    values = labels.result_values(summary)
+    assert set(values) == {key for key, _ in labels.RESULT_ROWS}
+    assert (values["late"], values["percent"]) == ("3", "50%")
+    cells = labels.history_cells(record)
+    assert len(cells) == len(labels.HISTORY_COLUMNS)
+    assert dict(zip(labels.HISTORY_COLUMNS, cells))["Late"] == "3"
+    assert cells[-1] == "50%"
+
+
+def test_accuracy_shows_late_only_when_there_is_some(words):
+    assert labels.accuracy_text(studied(words, 1)) == "80% (4/1)"
+    late = studied(words, 1, seen=7, correct=4, wrong=1, late=2)
+    assert labels.accuracy_text(late) == "57% (4/1/2)"
+
+
+def test_mistakes_text_adds_late():
+    assert labels.mistakes_text(1) == "1 mistake"
+    assert labels.mistakes_text(3, 0) == "3 mistakes"
+    assert labels.mistakes_text(0, 1) == "0 mistakes, 1 late"
+
+
+def test_overview_values_cover_every_tile():
+    overview = Overview(
+        studied=30, due=4, new_today=6, mastered=2, difficult=5,
+        accuracy=81, categories=(), late=7,
+    )
+    values = labels.overview_values(overview)
+    assert set(labels.PROGRESS_STATS) <= set(values)
+    assert set(labels.START_STATS) <= set(values)
+    assert list(labels.PROGRESS_STATS)[-1] == "late"
+    assert values["late"] == "7"

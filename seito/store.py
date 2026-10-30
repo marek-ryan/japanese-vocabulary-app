@@ -8,9 +8,11 @@ opening the app and closing it again leaves nothing behind.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
@@ -21,7 +23,10 @@ from urllib.parse import quote
 from seito.paths import DB_NAME
 from seito.srs import Progress
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# The file as it was before an upgrade, kept beside it so an older Seito can
+# be used again.
+BACKUP_NAME = "seito-v1-backup.db"
 
 RowT = TypeVar("RowT")
 
@@ -40,7 +45,8 @@ CREATE TABLE IF NOT EXISTS progress (
     seen          INTEGER NOT NULL DEFAULT 0,
     correct       INTEGER NOT NULL DEFAULT 0,
     wrong         INTEGER NOT NULL DEFAULT 0,
-    introduced    TEXT
+    introduced    TEXT,
+    late          INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
     id          INTEGER PRIMARY KEY,
@@ -51,7 +57,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     range_end   INTEGER,
     words       INTEGER NOT NULL,
     answers     INTEGER NOT NULL,
-    mistakes    INTEGER NOT NULL
+    mistakes    INTEGER NOT NULL,
+    late        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -77,9 +84,10 @@ class Mode(str, Enum):
 class SessionRecord:
     """One row of the session history.
 
-    `answers` counts every submitted answer including retries of missed
-    words, `mistakes` the wrong ones. Rows copied from the old app have no
-    start time, and old range rows only know where the range ended.
+    `answers` counts every answer including retries of missed words,
+    `mistakes` the wrong ones and `late` those whose time ran out. Rows
+    copied from the old app have no start time, and old range rows only
+    know where the range ended.
     """
 
     finished: datetime
@@ -91,10 +99,11 @@ class SessionRecord:
     range_start: int | None = None
     range_end: int | None = None
     id: int | None = None
+    late: int = 0
 
     @property
     def correct_answers(self) -> int:
-        return self.answers - self.mistakes
+        return self.answers - self.mistakes - self.late
 
     @property
     def accuracy(self) -> float | None:
@@ -275,7 +284,69 @@ class Store:
             except sqlite3.Error as error:
                 conn.close()
                 raise StoreError(f"Can't open {self.path}: {error}") from error
+        if version != SCHEMA_VERSION:
+            # Right after SCHEMA this finds the file current and changes
+            # nothing, unless an older Seito made it at the same moment.
+            self._upgrade(conn)
         return conn
+
+    def _upgrade(self, conn: sqlite3.Connection) -> None:
+        """Bring a version 1 file up to date in place, after a backup.
+
+        The write lock is taken first, so a second window opening the same
+        file waits and then finds it done. On failure the file is left at
+        version 1 and the connection is closed. Raises StoreError.
+        """
+        backup = self.data_dir / BACKUP_NAME
+        partial = backup.with_name(f"{backup.name}.tmp")
+        locked = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            locked = True
+            (value,) = conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            version = int(value)
+            if version > SCHEMA_VERSION:
+                conn.close()
+                raise StoreError(
+                    f"{self.path} was written by a newer version of Seito."
+                )
+            if version == SCHEMA_VERSION:
+                conn.execute("COMMIT")
+                return
+            # Rewritten every time: one left from an upgrade that was undone
+            # by hand would be older than this file.
+            shutil.copyfile(self.path, partial)
+            os.replace(partial, backup)
+            for table in ("progress", "sessions"):
+                columns = {
+                    row[1]
+                    for row in conn.execute(f"PRAGMA table_info({table})")
+                }
+                if "late" not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} "
+                        "ADD COLUMN late INTEGER NOT NULL DEFAULT 0"
+                    )
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute("COMMIT")
+        except (sqlite3.Error, OSError) as error:
+            # A copy made without the lock, or after it is released, would
+            # be another window's backup in progress.
+            if locked:
+                with suppress(OSError):
+                    partial.unlink(missing_ok=True)
+            # Closing rolls back whatever the upgrade had changed.
+            conn.close()
+            reason = (
+                _reason(error, self.path) if isinstance(error, OSError)
+                else str(error)
+            )
+            raise StoreError(f"Can't upgrade {self.path}: {reason}") from error
 
     def _reader(self) -> sqlite3.Connection | None:
         if self._conn is None and self.path.exists():
@@ -357,7 +428,7 @@ class Store:
 
     _PROGRESS_COLUMNS = (
         "word_id, interval, reps, ease, due, last_reviewed, "
-        "seen, correct, wrong, introduced"
+        "seen, correct, wrong, introduced, late"
     )
 
     def _parsed(self, what: str, parse: Callable[[], RowT]) -> RowT:
@@ -383,6 +454,7 @@ class Store:
                 correct=int(row[7]),
                 wrong=int(row[8]),
                 introduced=_parse_date(row[9]),
+                late=int(row[10]),
             ),
         )
 
@@ -401,7 +473,7 @@ class Store:
     def save_progress(self, progress: Progress) -> None:
         self._write(
             f"INSERT OR REPLACE INTO progress ({self._PROGRESS_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 progress.word_id,
                 progress.interval,
@@ -413,6 +485,7 @@ class Store:
                 progress.correct,
                 progress.wrong,
                 _date_text(progress.introduced),
+                progress.late,
             ),
         )
 
@@ -424,8 +497,8 @@ class Store:
         """Append a finished session and return it with its id."""
         row_id = self._write(
             "INSERT INTO sessions (started, finished, mode, range_start, "
-            "range_end, words, answers, mistakes) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "range_end, words, answers, mistakes, late) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 _time_text(record.started),
                 _time_text(record.finished),
@@ -435,6 +508,7 @@ class Store:
                 record.words,
                 record.answers,
                 record.mistakes,
+                record.late,
             ),
         )
         return replace(record, id=row_id)
@@ -455,6 +529,7 @@ class Store:
                 words=int(row[6]),
                 answers=int(row[7]),
                 mistakes=int(row[8]),
+                late=int(row[9]),
             ),
         )
 
@@ -462,7 +537,8 @@ class Store:
         """Every finished session, oldest first."""
         rows = self._read(
             "SELECT id, started, finished, mode, range_start, range_end, "
-            "words, answers, mistakes FROM sessions ORDER BY finished, id"
+            "words, answers, mistakes, late FROM sessions "
+            "ORDER BY finished, id"
         )
         return [self._record_from_row(row) for row in rows]
 

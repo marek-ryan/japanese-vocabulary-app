@@ -54,8 +54,8 @@ README_IMAGES = (
     "gtk-dark-progress.png",
     "qt-light-wrong.png",
 )
-# With this seed the demo session opens on 飛ぶ and 大好き: kanji with
-# their readings, and a believable mix-up (好き for 大好き).
+# With this seed the demo session opens on 歩く and 飛ぶ: kanji with
+# their readings, and a believable mix-up (飛行機 for 飛ぶ).
 SESSION_SEED = 1
 # The demo's "now": its history ends the day before.
 SHOT_TIME = datetime(2026, 10, 6, 19, 30)

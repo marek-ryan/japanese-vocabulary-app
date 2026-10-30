@@ -14,12 +14,14 @@ It runs on Linux with GTK 4 and libadwaita, and on Windows with Qt. Progress sta
 - **Difficult words** drills the words you get right less than 70% of the time, the weakest when they don't all fit. The first answer to each counts toward its accuracy, so practice can take a word off the list.
 - Type the answer in kana or kanji and press Enter. The next word shows right away. The previous one stays on screen with its correct form, in large type if you got it wrong.
 - A missed word comes back after two to seven others, picked at random, until it is typed right. Only the first try counts for its schedule.
+- The timer is off by default and works in all three modes. Each word gets 15 seconds on Easy, 10 on Medium (the default) or 5 on Hard. A bar under the prompt runs down, turns red for the last 3 seconds and holds while the window is in the background or a dialog is open.
+- When the time runs out, anything typed but not sent is dropped and the answer counts as late. A late word comes back like a missed one. Late answers are counted apart from mistakes, but never as right, so a word you keep running out of time on ends up among the difficult words.
 - Hiragana and katakana count the same, as do full-width and half-width characters. Spaces around the answer are ignored and an empty Enter does nothing.
 - Some prompts fit more than one word: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Any of them counts as right, but if you typed the other one, the asked word comes back until you type it, and its answer stays hidden.
 - Stop ends a session early and keeps the answers so far, as does closing the window.
-- A sound plays for each right and wrong answer, and a new one cuts off the last. Without an audio device Seito stays silent.
-- Words lists every word with its status (new, learning, due, difficult or mastered), accuracy, next review, review gap, times seen, last seen and ease. Search takes kanji, kana, English or a rank, and the list filters by status and group, starting on the words studied so far. Clicking a column header sorts by it.
-- Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, overall accuracy, a chart of each session's success rate over the 60 days up to the latest session, and the full session history. The chart follows the light or dark theme.
+- A sound plays for each right, wrong and late answer, and a new one cuts off the last. Without an audio device Seito stays silent.
+- Words lists every word with its status (new, learning, due, difficult or mastered), accuracy with its right, wrong and late counts, next review, review gap, times seen, last seen and ease. Search takes kanji, kana, English or a rank, and the list filters by status and group, starting on the words studied so far. Clicking a column header sorts by it.
+- Progress shows the words studied, mastered (review gap of 21 days or more), due and difficult, overall accuracy, late answers, a chart of each session's success rate over the 60 days up to the latest session, and the full session history with mistakes and late answers. The success rate counts only right answers, so late ones bring it down. The chart follows the light or dark theme.
 
 ![Progress in dark mode: the counts, success per session marked by kind of session, and the history](images/gtk-dark-progress.png)
 
@@ -32,6 +34,7 @@ SM-2, counted in calendar days:
 - The first right answer makes a word due again in 1 day, the second in 6. After that the interval is multiplied by the word's ease and rounded up, up to 365 days.
 - Ease starts at 2.5. A right answer leaves it where it is (SM-2 quality 4), so intervals don't run away.
 - A wrong answer starts the word over: due tomorrow, ease down by 0.2, never below 1.3.
+- A late answer starts the word over too, but leaves its ease alone.
 - A word is due for the whole of its day, so a morning session finds everything due that day.
 - Range and difficult drills only move words that are new or already due. Extra practice never pushes a review further out.
 
@@ -151,7 +154,7 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
     env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-474 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+566 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
 `python scripts/check_buttons.py` clicks through every control of both versions, apart from the Words window, on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 

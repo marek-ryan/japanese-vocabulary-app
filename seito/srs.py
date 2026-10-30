@@ -2,6 +2,8 @@
 
 A correct answer is graded as SM-2 quality 4, which leaves the ease where it
 is. A wrong answer starts the word over: due tomorrow, ease down by 0.2.
+A late answer, one whose time ran out, also starts the word over but keeps
+its ease, and counts against its accuracy like a wrong one.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from enum import Enum
 
 DEFAULT_EASE = 2.5
 MIN_EASE = 1.3
@@ -18,6 +21,14 @@ SECOND_INTERVAL = 6
 MAX_INTERVAL = 365
 MASTERED_INTERVAL = 21
 DIFFICULT_ACCURACY = 0.7
+
+
+class Outcome(str, Enum):
+    """How one answer went. LATE means its time ran out."""
+
+    RIGHT = "right"
+    WRONG = "wrong"
+    LATE = "late"
 
 
 @dataclass(frozen=True)
@@ -34,6 +45,7 @@ class Progress:
     correct: int = 0
     wrong: int = 0
     introduced: date | None = None
+    late: int = 0
 
     def is_due(self, today: date) -> bool:
         return self.due is None or self.due <= today
@@ -68,10 +80,10 @@ def next_interval(interval: int, reps: int, ease: float) -> int:
     return min(max(grown, FIRST_INTERVAL), MAX_INTERVAL)
 
 
-def review(progress: Progress, correct: bool, now: datetime) -> Progress:
+def review(progress: Progress, outcome: Outcome, now: datetime) -> Progress:
     """Grade one answer and return the updated progress."""
     today = now.date()
-    if correct:
+    if outcome is Outcome.RIGHT:
         interval = next_interval(
             progress.interval, progress.reps, progress.ease,
         )
@@ -80,26 +92,30 @@ def review(progress: Progress, correct: bool, now: datetime) -> Progress:
     else:
         interval = FIRST_INTERVAL
         reps = 0
-        ease = round(max(progress.ease - EASE_PENALTY, MIN_EASE), 2)
+        ease = progress.ease
+        if outcome is Outcome.WRONG:
+            ease = round(max(progress.ease - EASE_PENALTY, MIN_EASE), 2)
     return replace(
-        progress,
+        _counted(progress, outcome),
         interval=interval,
         reps=reps,
         ease=ease,
         due=today + timedelta(days=interval),
         last_reviewed=now.replace(microsecond=0),
-        seen=progress.seen + 1,
-        correct=progress.correct + int(correct),
-        wrong=progress.wrong + int(not correct),
         introduced=today if progress.seen == 0 else progress.introduced,
     )
 
 
-def practise(progress: Progress, correct: bool) -> Progress:
+def practice(progress: Progress, outcome: Outcome) -> Progress:
     """Count an answer towards a word's accuracy and leave its schedule."""
+    return _counted(progress, outcome)
+
+
+def _counted(progress: Progress, outcome: Outcome) -> Progress:
     return replace(
         progress,
         seen=progress.seen + 1,
-        correct=progress.correct + int(correct),
-        wrong=progress.wrong + int(not correct),
+        correct=progress.correct + (outcome is Outcome.RIGHT),
+        wrong=progress.wrong + (outcome is Outcome.WRONG),
+        late=progress.late + (outcome is Outcome.LATE),
     )

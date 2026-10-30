@@ -6,6 +6,7 @@ import math
 from datetime import date
 
 from seito.session import (
+    TIMER_SECONDS,
     AnswerResult,
     CategoryInfo,
     Overview,
@@ -13,6 +14,7 @@ from seito.session import (
     SessionSummary,
     Show,
     Status,
+    TimerLevel,
     WordRow,
 )
 from seito.srs import DIFFICULT_ACCURACY
@@ -46,15 +48,17 @@ PROGRESS_STATS = {
     "due": "Due today",
     "difficult": "Difficult",
     "accuracy": "Accuracy",
+    "late": "Late",
 }
 RESULT_ROWS = (
     ("words", "Words asked"),
     ("first_try", "Right the first time"),
     ("answers", "Answers"),
     ("mistakes", "Mistakes"),
+    ("late", "Late"),
     ("percent", "Accuracy"),
 )
-HISTORY_COLUMNS = ("Finished", "Mode", "Words", "Mistakes", "Success")
+HISTORY_COLUMNS = ("Finished", "Mode", "Words", "Mistakes", "Late", "Success")
 WORD_COLUMNS = (
     "#", "Word", "Kana", "English", "Status", "Accuracy", "Next review",
     "Gap", "Seen", "Last seen", "Ease",
@@ -75,6 +79,20 @@ RANGE_TITLE = "Ranks"
 RANGE_FROM = "From"
 RANGE_TO = "to"
 NEW_WORDS_FROM = "New words from"
+TIMER_TITLE = "Timer"
+TIMER_HINT = "Answer before time runs out"
+TIMER_LEVEL_TITLE = "Time per word"
+# In TimerLevel order, which is the order the choice lists them in.
+TIMER_LEVELS = {
+    level: f"{name}, {TIMER_SECONDS[level]} s"
+    for level, name in (
+        (TimerLevel.EASY, "Easy"),
+        (TimerLevel.MEDIUM, "Medium"),
+        (TimerLevel.HARD, "Hard"),
+    )
+}
+LATE_VERDICT = "Too slow"
+LATE_ANSWER = "Nothing sent in time"
 PROMPT_HINT = "Type it in Japanese, then press Enter"
 NO_ANSWERS_YET = "No answers yet"
 NO_SESSIONS = "No sessions yet"
@@ -136,6 +154,7 @@ def overview_values(overview: Overview) -> dict[str, str]:
         "mastered": str(overview.mastered),
         "difficult": str(overview.difficult),
         "accuracy": percent_text(overview.accuracy),
+        "late": str(overview.late),
     }
 
 
@@ -149,6 +168,7 @@ def result_values(summary: SessionSummary) -> dict[str, str]:
         "first_try": str(summary.first_try),
         "answers": str(summary.answers),
         "mistakes": str(summary.mistakes),
+        "late": str(summary.late),
         "percent": percent_text(summary.percent),
     }
 
@@ -160,6 +180,7 @@ def history_cells(record: SessionRecord) -> tuple[str, ...]:
         record.mode_label,
         str(record.words),
         str(record.mistakes),
+        str(record.late),
         percent_text(record.percent),
     )
 
@@ -189,11 +210,17 @@ def word_cells(row: WordRow, today: date) -> tuple[str, ...]:
 
 
 def accuracy_text(row: WordRow) -> str:
-    """The share right, then right and wrong answers: "80% (4/1)"."""
+    """The share right, then right and wrong answers: "80% (4/1)".
+
+    Late answers, when there are any, come third: "57% (4/1/2)".
+    """
     progress, percent = row.progress, row.percent
     if progress is None or percent is None:
         return "-"
-    return f"{percent}% ({progress.correct}/{progress.wrong})"
+    counts = f"{progress.correct}/{progress.wrong}"
+    if progress.late:
+        counts += f"/{progress.late}"
+    return f"{percent}% ({counts})"
 
 
 def next_review_text(due: date | None, today: date) -> str:
@@ -269,8 +296,10 @@ def words_empty_text(
     return title, "Pick All to see the whole list."
 
 
-def mistakes_text(count: int) -> str:
-    return plural(count, "mistake")
+def mistakes_text(count: int, late: int = 0) -> str:
+    """The count on the study page, e.g. "3 mistakes, 2 late"."""
+    text = plural(count, "mistake")
+    return f"{text}, {late} late" if late else text
 
 
 def new_count(info: CategoryInfo) -> str:
@@ -356,11 +385,13 @@ def results_text(summary: SessionSummary) -> tuple[str, str]:
 
 
 def answer_state(result: AnswerResult) -> str:
-    """How an answer went: "correct", "wrong" or "again".
+    """How an answer went: "correct", "wrong", "late" or "again".
 
     "again" is a right answer that spelled another word with the same
-    prompt, so the asked word comes back.
+    prompt, so the asked word comes back. "late" is time running out.
     """
+    if result.late:
+        return "late"
     if result.borrowed:
         return "again"
     return "correct" if result.correct else "wrong"
@@ -368,12 +399,19 @@ def answer_state(result: AnswerResult) -> str:
 
 def verdict(result: AnswerResult) -> str:
     """The heading over the feedback for an answer."""
+    if result.late:
+        return LATE_VERDICT
     if result.borrowed and result.matched is not None:
         return (
             f"Right, that is {result.matched.japanese}. Another word fits "
             "too and comes back."
         )
     return "Correct" if result.correct else "Wrong"
+
+
+def answer_text(result: AnswerResult) -> str:
+    """What the "Your answer" row shows."""
+    return LATE_ANSWER if result.late else result.answer
 
 
 def feedback_words(

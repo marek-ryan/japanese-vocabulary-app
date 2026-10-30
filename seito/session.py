@@ -7,6 +7,9 @@ never pushes a word's schedule ahead. A difficult-words drill still counts
 the first answer to each of its other words towards that word's accuracy,
 so practice there can take a word off the difficult list.
 
+With the timer on, a word whose time runs out counts as late, not wrong,
+and comes back a few words later like a missed one.
+
 When two words share an English prompt, either one is right. Typing the
 other word moves nothing, though, and the asked word comes back until its
 own spelling is typed, so each word is learned by typing it.
@@ -16,13 +19,14 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
-from seito.srs import Progress, practise, review
+from seito.srs import Outcome, Progress, practice, review
 from seito.store import Mode, SessionRecord, Store
 from seito.words import CATEGORY_NAMES, Word, WordList, normalize
 
@@ -40,6 +44,8 @@ MAX_REQUEUE_GAP = 7
 _WHOLE_NUMBER = re.compile(r"-?[0-9]+")
 
 Clock = Callable[[], datetime]
+# Seconds that only ever go forward, such as time.monotonic.
+Ticker = Callable[[], float]
 
 
 class SessionError(Exception):
@@ -57,6 +63,19 @@ class NothingToStudy(SessionError):
 # ----------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------
+
+
+class TimerLevel(str, Enum):
+    EASY = "easy"
+    MEDIUM = "medium"
+    HARD = "hard"
+
+
+TIMER_SECONDS = {
+    TimerLevel.EASY: 15, TimerLevel.MEDIUM: 10, TimerLevel.HARD: 5,
+}
+# Seconds left when the countdown starts warning.
+TIMER_WARNING = 3
 
 
 def _int_setting(
@@ -78,6 +97,13 @@ class Settings:
     range_start: int = 1
     range_end: int = 10
     new_per_day: int = NEW_PER_DAY
+    timer: bool = False
+    timer_level: TimerLevel = TimerLevel.MEDIUM
+
+    @property
+    def timer_seconds(self) -> int | None:
+        """Time per word, or None with the timer off."""
+        return TIMER_SECONDS[self.timer_level] if self.timer else None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +113,8 @@ class Settings:
             "range_start": self.range_start,
             "range_end": self.range_end,
             "new_per_day": self.new_per_day,
+            "timer": self.timer,
+            "timer_level": self.timer_level.value,
         }
 
     @classmethod
@@ -97,6 +125,13 @@ class Settings:
             mode = Mode(data.get("mode", defaults.mode.value))
         except ValueError:
             mode = defaults.mode
+        try:
+            timer_level = TimerLevel(
+                data.get("timer_level", defaults.timer_level.value)
+            )
+        except ValueError:
+            timer_level = defaults.timer_level
+        timer = data.get("timer", defaults.timer)
         raw_categories = data.get("categories")
         if isinstance(raw_categories, list) and all(
             isinstance(item, int) and item in CATEGORY_NAMES
@@ -120,6 +155,8 @@ class Settings:
             new_per_day=_int_setting(
                 data, "new_per_day", defaults.new_per_day, 0, 1000,
             ),
+            timer=timer if isinstance(timer, bool) else defaults.timer,
+            timer_level=timer_level,
         )
 
 
@@ -152,6 +189,7 @@ class Overview:
     difficult: int
     accuracy: int | None
     categories: tuple[CategoryInfo, ...]
+    late: int = 0
 
 
 def introduced_today(progress: Iterable[Progress], today: date) -> int:
@@ -190,6 +228,7 @@ def build_overview(
         difficult=sum(1 for item in known if item.is_difficult),
         accuracy=100 * correct // seen if seen else None,
         categories=tuple(categories),
+        late=sum(item.late for item in known),
     )
 
 
@@ -344,6 +383,82 @@ def parse_range(
 
 
 # ----------------------------------------------------------------------
+# Answer timer
+# ----------------------------------------------------------------------
+
+
+class Countdown:
+    """Time left to answer the word on screen. Paused time doesn't count.
+
+    Pausing works whether or not the countdown has started, and start()
+    gives the full time again while keeping a pause in place.
+    """
+
+    def __init__(
+        self, seconds: float, ticker: Ticker = time.monotonic,
+    ) -> None:
+        self.seconds = seconds
+        self._ticker = ticker
+        self._started = False
+        # Time counted up to the last pause, start or resume.
+        self._used = 0.0
+        self._since: float | None = None
+        self._paused = False
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def running(self) -> bool:
+        """Started and not paused."""
+        return self._started and not self._paused
+
+    def start(self) -> None:
+        """Count the full time from now."""
+        self._started = True
+        self._used = 0.0
+        self._since = None if self._paused else self._ticker()
+
+    def stop(self) -> None:
+        self._started = False
+        self._used = 0.0
+        self._since = None
+
+    def pause(self) -> None:
+        if self._paused:
+            return
+        self._paused = True
+        if self._since is not None:
+            self._used += self._ticker() - self._since
+            self._since = None
+
+    def resume(self) -> None:
+        if not self._paused:
+            return
+        self._paused = False
+        if self._started:
+            self._since = self._ticker()
+
+    def remaining(self) -> float:
+        used = self._used
+        if self._since is not None:
+            used += self._ticker() - self._since
+        return max(0.0, self.seconds - used)
+
+    def fraction(self) -> float:
+        """The share of the time left, from 1.0 down to 0.0."""
+        return self.remaining() / self.seconds
+
+    def expired(self) -> bool:
+        return self._started and self.remaining() == 0
+
+    def warning(self) -> bool:
+        """True in the last TIMER_WARNING seconds."""
+        return self._started and self.remaining() <= TIMER_WARNING
+
+
+# ----------------------------------------------------------------------
 # Running a session
 # ----------------------------------------------------------------------
 
@@ -355,7 +470,8 @@ class AnswerResult:
     `matched` is the word the answer spelled. `borrowed` means it is
     another word with the same English prompt: the answer is right but
     changed nothing, and `word` comes back. Its answer must not be shown
-    then, as the next try is graded as the first.
+    then, as the next try is graded as the first. `late` means time ran out
+    before anything was sent, so `answer` is empty.
     """
 
     word: Word
@@ -366,6 +482,7 @@ class AnswerResult:
     graded: bool
     borrowed: bool
     finished: bool
+    late: bool = False
 
 
 @dataclass(frozen=True)
@@ -378,10 +495,11 @@ class SessionSummary:
     first_try: int
     completed: bool
     record: SessionRecord | None
+    late: int = 0
 
     @property
     def correct_answers(self) -> int:
-        return self.answers - self.mistakes
+        return self.answers - self.mistakes - self.late
 
     @property
     def percent(self) -> int | None:
@@ -394,7 +512,7 @@ class Session:
     """One study session. Build it with start_session().
 
     `gradable` words have their schedule updated on the first attempt.
-    `practised` words only have that attempt counted towards their accuracy.
+    `practiced` words only have that attempt counted towards their accuracy.
     """
 
     def __init__(
@@ -407,7 +525,7 @@ class Session:
         *,
         new_count: int,
         review_count: int,
-        practised: frozenset[int] = frozenset(),
+        practiced: frozenset[int] = frozenset(),
         clock: Clock = datetime.now,
         rng: random.Random | None = None,
     ) -> None:
@@ -415,7 +533,7 @@ class Session:
         self.store = store
         self.settings = settings
         self.gradable = gradable
-        self.practised = practised
+        self.practiced = practiced
         self.new_count = new_count
         self.review_count = review_count
         self.total = len(queue)
@@ -427,6 +545,7 @@ class Session:
         self._attempted: set[int] = set()
         self._answers = 0
         self._mistakes = 0
+        self._late = 0
         self._done = 0
         self._first_try = 0
         self._summary: SessionSummary | None = None
@@ -456,6 +575,11 @@ class Session:
         return self._mistakes
 
     @property
+    def late(self) -> int:
+        """Answers whose time ran out."""
+        return self._late
+
+    @property
     def is_finished(self) -> bool:
         return self._summary is not None
 
@@ -483,15 +607,10 @@ class Session:
         borrowed = matched is not None and matched.id != word.id
         recorded = first_attempt and not borrowed
         graded = recorded and word.id in self.gradable
-        if graded or (recorded and word.id in self.practised):
-            # One transaction, so another window on the same folder can't
-            # save this word in between.
-            with self.store.transaction():
-                current = self.store.get_progress(word.id) or Progress(word.id)
-                self.store.save_progress(
-                    review(current, correct, self._clock()) if graded
-                    else practise(current, correct)
-                )
+        if graded or (recorded and word.id in self.practiced):
+            self._record(
+                word, Outcome.RIGHT if correct else Outcome.WRONG, graded,
+            )
 
         self._queue.pop(0)
         self._asked.add(word.id)
@@ -522,6 +641,50 @@ class Session:
             finished=finished,
         )
 
+    def time_out(self) -> AnswerResult | None:
+        """Count the current word late, as its time ran out, and ask it again.
+
+        Returns None once the session is over. If progress can't be saved,
+        the StoreError leaves the session as it was.
+        """
+        word = self.current
+        if word is None:
+            return None
+        first_attempt = word.id not in self._attempted
+        graded = first_attempt and word.id in self.gradable
+        if graded or (first_attempt and word.id in self.practiced):
+            self._record(word, Outcome.LATE, graded)
+
+        self._queue.pop(0)
+        self._asked.add(word.id)
+        self._answers += 1
+        self._late += 1
+        self._attempted.add(word.id)
+        # A last word goes straight back in, so the session never ends here.
+        self._requeue(word)
+        return AnswerResult(
+            word=word,
+            answer="",
+            correct=False,
+            matched=None,
+            first_attempt=first_attempt,
+            graded=graded,
+            borrowed=False,
+            finished=False,
+            late=True,
+        )
+
+    def _record(self, word: Word, outcome: Outcome, graded: bool) -> None:
+        """Save the first attempt at a word: graded, or only counted."""
+        # One transaction, so another window on the same folder can't save
+        # this word in between.
+        with self.store.transaction():
+            current = self.store.get_progress(word.id) or Progress(word.id)
+            self.store.save_progress(
+                review(current, outcome, self._clock()) if graded
+                else practice(current, outcome)
+            )
+
     def stop(self) -> SessionSummary:
         """End the session early. Safe to call more than once."""
         if self._summary is not None:
@@ -549,6 +712,7 @@ class Session:
             first_try=self._first_try,
             completed=completed,
             record=None,
+            late=self._late,
         )
         if self._answers:
             in_range = self.mode is Mode.RANGE
@@ -564,6 +728,7 @@ class Session:
                     words=len(self._asked),
                     answers=self._answers,
                     mistakes=self._mistakes,
+                    late=self._late,
                 )
             )
             self._summary = replace(self._summary, record=record)
@@ -716,7 +881,7 @@ def start_session(
     rng = rng or random.Random()
     today = clock().date()
     progress = store.all_progress()
-    practised: frozenset[int] = frozenset()
+    practiced: frozenset[int] = frozenset()
 
     if settings.mode is Mode.SRS:
         queue, new_count, review_count = _plan_srs(
@@ -747,7 +912,7 @@ def start_session(
         new_count = len(new_ids)
         review_count = len(due_ids)
         if settings.mode is Mode.DIFFICULT:
-            practised = frozenset(word.id for word in queue) - gradable
+            practiced = frozenset(word.id for word in queue) - gradable
 
     return Session(
         words,
@@ -757,7 +922,7 @@ def start_session(
         gradable,
         new_count=new_count,
         review_count=review_count,
-        practised=practised,
+        practiced=practiced,
         clock=clock,
         rng=rng,
     )

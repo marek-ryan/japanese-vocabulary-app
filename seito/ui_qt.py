@@ -42,6 +42,7 @@ from PySide6.QtGui import (
     QFontDatabase,
     QGuiApplication,
     QIcon,
+    QInputMethodEvent,
     QKeyEvent,
     QKeySequence,
     QPainter,
@@ -93,6 +94,7 @@ from seito.session import (
     MAX_LENGTH,
     MIN_LENGTH,
     AnswerResult,
+    Countdown,
     Overview,
     Session,
     SessionError,
@@ -119,6 +121,7 @@ ICON_COLOR = "#e94560"
 # and card colors of common light and dark palettes.
 GOOD = {False: "#1a6e2e", True: "#7ad66d"}
 BAD = {False: "#b42318", True: "#ffabb3"}
+WARN = {False: "#8a5300", True: "#f5c451"}
 MIN_CONTRAST = 4.5
 # Without a Japanese font named first, the system fallback often picks a
 # Chinese or Korean font for kanji, which draws many of them differently.
@@ -202,8 +205,10 @@ class Theme:
     on_accent: str
     good: str
     bad: str
+    warn: str
     good_soft: str
     bad_soft: str
+    warn_soft: str
 
     @classmethod
     def from_palette(cls, palette: QPalette) -> Theme:
@@ -219,6 +224,7 @@ class Theme:
         accent = _readable_behind(on_accent, palette.color(role.Highlight))
         good = QColor(GOOD[dark])
         bad = QColor(BAD[dark])
+        warn = QColor(WARN[dark])
         return cls(
             dark=dark,
             window=window.name(),
@@ -235,8 +241,10 @@ class Theme:
             on_accent=on_accent.name(),
             good=good.name(),
             bad=bad.name(),
+            warn=warn.name(),
             good_soft=_mix(card, good, 0.12).name(),
             bad_soft=_mix(card, bad, 0.12).name(),
+            warn_soft=_mix(card, warn, 0.12).name(),
         )
 
     @classmethod
@@ -264,8 +272,10 @@ QLabel[role="verdict"] {{
 QLabel[role="verdict"][state="correct"] {{ color: {t.good}; }}
 QLabel[role="verdict"][state="again"] {{ color: {t.good}; }}
 QLabel[role="verdict"][state="wrong"] {{ color: {t.bad}; }}
+QLabel[role="verdict"][state="late"] {{ color: {t.warn}; }}
 QLabel[role="expected"] {{ font-size: 16pt; }}
-QLabel[role="expected"][state="wrong"] {{
+QLabel[role="expected"][state="wrong"],
+QLabel[role="expected"][state="late"] {{
     font-size: 22pt;
     font-weight: 700;
 }}
@@ -281,6 +291,10 @@ QFrame[role="card"][state="correct"], QFrame[role="card"][state="again"] {{
 QFrame[role="card"][state="wrong"] {{
     background-color: {t.bad_soft};
     border-color: {t.bad};
+}}
+QFrame[role="card"][state="late"] {{
+    background-color: {t.warn_soft};
+    border-color: {t.warn};
 }}
 QPushButton {{
     background-color: {t.card};
@@ -322,6 +336,7 @@ QProgressBar {{
     max-height: 6px;
 }}
 QProgressBar::chunk {{ background-color: {t.accent}; border-radius: 3px; }}
+QProgressBar#timer[state="low"]::chunk {{ background-color: {t.bad}; }}
 QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QScrollArea {{ border: none; }}
 """
@@ -465,9 +480,11 @@ def make_button(text: str, *, primary: bool = False) -> QPushButton:
     return button
 
 
-def make_choice_box(items: Iterable[str], name: str) -> QComboBox:
+def make_choice_box(
+    items: Iterable[str], name: str, kind: type[QComboBox] = QComboBox,
+) -> QComboBox:
     """A drop-down list of `items`, the first one picked."""
-    box = QComboBox()
+    box = kind()
     box.addItems(list(items))
     box.setAccessibleName(name)
     return box
@@ -666,6 +683,23 @@ class QuietSpinBox(QSpinBox):
             event.ignore()
 
 
+class QuietComboBox(QComboBox):
+    """A drop-down that the mouse wheel only changes once it has the focus.
+
+    For the same reason as QuietSpinBox.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
 # ----------------------------------------------------------------------
 # Start screen
 # ----------------------------------------------------------------------
@@ -732,6 +766,28 @@ class StartPage(QWidget):
             labels.range_hint(words), "muted", wrap=True,
         )
 
+        self._timer_levels = tuple(labels.TIMER_LEVELS)
+        self.timer_check = QCheckBox(labels.TIMER_TITLE)
+        self.timer_check.setToolTip(labels.TIMER_HINT)
+        self.timer_box = make_choice_box(
+            labels.TIMER_LEVELS.values(), labels.TIMER_LEVEL_TITLE,
+            QuietComboBox,
+        )
+        self.timer_box.setToolTip(labels.TIMER_LEVEL_TITLE)
+        self.timer_box.setCurrentIndex(
+            self._timer_levels.index(settings.timer_level),
+        )
+        self.timer_check.toggled.connect(self.timer_box.setEnabled)
+        self.timer_check.setChecked(settings.timer)
+        self.timer_box.setEnabled(settings.timer)
+        self.timer_row = QWidget()
+        timer_layout = QHBoxLayout(self.timer_row)
+        timer_layout.setContentsMargins(0, 0, 0, 0)
+        timer_layout.setSpacing(10)
+        timer_layout.addWidget(self.timer_check)
+        timer_layout.addStretch(1)
+        timer_layout.addWidget(self.timer_box)
+
         session_layout = QVBoxLayout()
         session_layout.setSpacing(6)
         session_layout.addWidget(make_label("Session", "heading"))
@@ -741,6 +797,7 @@ class StartPage(QWidget):
         session_layout.addWidget(self.length_row)
         session_layout.addWidget(self.range_row)
         session_layout.addWidget(self.range_hint)
+        session_layout.addWidget(self.timer_row)
         # Below the controls, where GTK puts it too.
         session_layout.addSpacing(6)
         session_layout.addWidget(self.mode_hint)
@@ -874,6 +931,8 @@ class StartPage(QWidget):
             self.from_edit.text(),
             self.to_edit.text(),
             strict=strict,
+            timer=self.timer_check.isChecked(),
+            timer_level=self._timer_levels[self.timer_box.currentIndex()],
         )
 
 
@@ -894,6 +953,8 @@ class StudyPage(QWidget):
         super().__init__(parent)
         self._ctx = ctx
         self.session: Session | None = None
+        self.countdown: Countdown | None = None
+        self._paused = False
 
         # GTK shows the session in the header bar; Qt has none.
         self.mode_label = make_label("", "heading")
@@ -906,6 +967,17 @@ class StudyPage(QWidget):
         counts.addWidget(self.mistakes_label)
 
         self.prompt_label = make_label("", "prompt", wrap=True, center=True)
+        self.timer_bar = QProgressBar()
+        self.timer_bar.setObjectName("timer")
+        self.timer_bar.setAccessibleName(labels.TIMER_TITLE)
+        self.timer_bar.setRange(0, 1000)
+        self.timer_bar.setTextVisible(False)
+        self.timer_bar.hide()
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(50)
+        self._tick_timer.timeout.connect(self.tick)
+        self.finished.connect(self.stop_timer)
+        self.stopped_empty.connect(self.stop_timer)
         # A centered QLineEdit hides its placeholder while focused, so the
         # hint lives in its own label.
         self.hint_label = make_label(
@@ -968,6 +1040,7 @@ class StudyPage(QWidget):
         column.addWidget(self.progress_bar)
         column.addSpacing(24)
         column.addWidget(self.prompt_label)
+        column.addWidget(self.timer_bar)
         column.addWidget(self.hint_label)
         column.addSpacing(6)
         column.addWidget(self.answer_edit)
@@ -990,6 +1063,83 @@ class StudyPage(QWidget):
         self.answer_edit.clear()
         self._clear_feedback()
         self._show_current()
+        self.countdown = self._ctx.countdown(session)
+        self.timer_bar.setVisible(self.countdown is not None)
+        if self.countdown is not None:
+            if self._paused:
+                self.countdown.pause()
+            self.countdown.start()
+        self._show_time()
+
+    def set_paused(self, paused: bool) -> None:
+        """Stop the clock on the word, or let it run on from where it was."""
+        self._paused = paused
+        if self.countdown is not None:
+            if paused:
+                self.countdown.pause()
+            else:
+                self.countdown.resume()
+        self._show_time()
+
+    def stop_timer(self) -> None:
+        self.countdown = None
+        self._tick_timer.stop()
+
+    def _restart_timer(self) -> None:
+        """Give the word now on screen the full time."""
+        if self.countdown is not None:
+            self.countdown.start()
+        self._show_time()
+
+    def _show_time(self) -> None:
+        """Draw the time left, and tick only while it is running out."""
+        countdown = self.countdown
+        if countdown is None or not countdown.running:
+            self._tick_timer.stop()
+        elif not self._tick_timer.isActive():
+            self._tick_timer.start()
+        if countdown is not None:
+            self.timer_bar.setValue(round(countdown.fraction() * 1000))
+            state = "low" if countdown.warning() else "normal"
+            restyle(self.timer_bar, "state", state)
+
+    def tick(self) -> None:
+        countdown = self.countdown
+        if countdown is not None and countdown.running and countdown.expired():
+            try:
+                self._time_out()
+            except Exception:
+                # A full turn, or the word on screen would run out again
+                # the moment the error message closes.
+                countdown.start()
+                raise
+        self._show_time()
+
+    def _time_out(self) -> None:
+        """Count the word late, as the time for it ran out."""
+        session, countdown = self.session, self.countdown
+        if session is None or countdown is None:
+            return
+        # Whatever was typed goes, the input method's unfinished text too.
+        # The empty event drops that text from the field when the input
+        # method doesn't send one after the reset.
+        QGuiApplication.inputMethod().reset()
+        QApplication.sendEvent(self.answer_edit, QInputMethodEvent())
+        self.answer_edit.clear()
+        try:
+            result = self._ctx.time_out(session)
+        except StoreError as error:
+            # Another full turn, so the save isn't tried again every tick.
+            countdown.start()
+            self.failed.emit(error)
+            return
+        if result is None:
+            self.stop_timer()
+            return
+        self._show_feedback(result)
+        self.answered.emit()
+        self._show_current()
+        self._restart_timer()
 
     def _set_state(self, state: str) -> None:
         """Color the feedback card: "idle" or a labels.answer_state()."""
@@ -1018,7 +1168,9 @@ class StudyPage(QWidget):
         word = session.current
         self.prompt_label.setText(word.english if word else "")
         self.count_label.setText(f"{session.done} / {session.total}")
-        self.mistakes_label.setText(labels.mistakes_text(session.mistakes))
+        self.mistakes_label.setText(
+            labels.mistakes_text(session.mistakes, session.late),
+        )
         self.progress_bar.setValue(session.done)
         self.answer_edit.setFocus()
 
@@ -1041,6 +1193,8 @@ class StudyPage(QWidget):
         if result is not None:
             self._show_feedback(result)
             self.answered.emit()
+            if not session.is_finished:
+                self._restart_timer()
         self._show_current()
         if session.summary is not None:
             self.finished.emit(session.summary)
@@ -1054,7 +1208,9 @@ class StudyPage(QWidget):
         self.also_label.setText(", ".join(others))
         self._show_row("also", bool(others))
         self.previous_label.setText(result.word.english)
-        self.answer_label.setText(breakable(result.answer))
+        answer = labels.answer_text(result)
+        # Only a typed answer needs help to wrap.
+        self.answer_label.setText(answer if result.late else breakable(answer))
 
     def stop(self) -> None:
         session = self.session
@@ -1727,14 +1883,15 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
         if is_palette_change(event):
             self.apply_theme()
-        elif (
-            event.type() == QEvent.Type.ActivationChange
-            and self.isActiveWindow()
-            and self.stack.currentWidget() is self.start_page
-            and self.ctx.is_new_day(self._counts_day)
-        ):
-            # Open since yesterday: today's reviews and new words differ.
-            self.refresh_start()
+        elif event.type() == QEvent.Type.ActivationChange:
+            self._update_timer_pause()
+            if (
+                self.isActiveWindow()
+                and self.stack.currentWidget() is self.start_page
+                and self.ctx.is_new_day(self._counts_day)
+            ):
+                # Open since yesterday: today's reviews and new words differ.
+                self.refresh_start()
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -1745,6 +1902,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self.show_store_error(error))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.study_page.stop_timer()
         for window in (self.progress_dialog, self.words_dialog, self.message):
             if window is not None:
                 window.close()
@@ -1798,6 +1956,15 @@ class MainWindow(QMainWindow):
         self.study_page.begin(session)
         self.stack.setCurrentWidget(self.study_page)
         self.study_page.answer_edit.setFocus()
+        self._update_timer_pause()
+
+    def _update_timer_pause(self) -> None:
+        """Hold the timer while Seito is inactive or a dialog is open."""
+        others = (self.progress_dialog, self.words_dialog, self.message)
+        self.study_page.set_paused(
+            not self.isActiveWindow()
+            or any(window is not None for window in others)
+        )
 
     def show_results(self, summary: SessionSummary) -> None:
         self.results_page.show_summary(summary)
@@ -1827,6 +1994,7 @@ class MainWindow(QMainWindow):
         # Not modal: Qt ignores a close request to a window that a modal
         # dialog blocks.
         dialog.show()
+        self._update_timer_pause()
 
     def reload_progress(self, *, counts_only: bool = False) -> None:
         """Bring an open Progress window up to date with the history."""
@@ -1849,6 +2017,7 @@ class MainWindow(QMainWindow):
     def _progress_closed(self) -> None:
         self.progress_dialog = None
         self._restore_focus()
+        self._update_timer_pause()
 
     def open_words(self) -> None:
         if self.words_dialog is not None:
@@ -1866,6 +2035,7 @@ class MainWindow(QMainWindow):
         self.words_dialog = dialog
         # Not modal, for the same reason as Progress.
         dialog.show()
+        self._update_timer_pause()
 
     def reload_words(self) -> None:
         """Bring an open Words window up to date with the schedule."""
@@ -1880,6 +2050,7 @@ class MainWindow(QMainWindow):
     def _words_closed(self) -> None:
         self.words_dialog = None
         self._restore_focus()
+        self._update_timer_pause()
 
     def _restore_focus(self) -> None:
         # The focus would go back to the button that opened the closed
@@ -1916,10 +2087,12 @@ class MainWindow(QMainWindow):
         # Not modal, like Progress, so closing the window still quits.
         box.setWindowModality(Qt.WindowModality.NonModal)
         box.show()
+        self._update_timer_pause()
         return box
 
     def _message_closed(self) -> None:
         self.message = None
+        self._update_timer_pause()
 
     def show_store_error(self, error: StoreError) -> None:
         self.show_message(labels.STORE_PROBLEM, str(error))

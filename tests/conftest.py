@@ -64,6 +64,19 @@ class FakeClock:
         self.now += timedelta(**delta)
 
 
+class FakeMonotonic:
+    """A monotonic clock in seconds that the test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 def pytest_unconfigure(config: pytest.Config) -> None:
     shutil.rmtree(RUN_HOME, ignore_errors=True)
 
@@ -125,6 +138,11 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
+def ticker() -> FakeMonotonic:
+    return FakeMonotonic()
+
+
+@pytest.fixture
 def data_dir(tmp_path: Path) -> Path:
     """A data folder that does not exist yet."""
     return tmp_path / "data"
@@ -138,14 +156,15 @@ def store(data_dir: Path):
 
 
 @pytest.fixture
-def ctx(words, store, clock, data_dir):
-    """An AppContext on an empty data folder, silent, on the fake clock."""
+def ctx(words, store, clock, ticker, data_dir):
+    """An AppContext on an empty data folder, silent, on the fake clocks."""
     context = AppContext(
         words=words,
         store=store,
         sounds=Sounds(enabled=False),
         settings=Settings(),
         clock=clock,
+        ticker=ticker,
     )
     yield context
     context.close()

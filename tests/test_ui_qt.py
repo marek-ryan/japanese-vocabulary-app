@@ -51,7 +51,7 @@ from PySide6.QtWidgets import (
 
 from seito import labels, ui_qt
 from seito.paths import DB_NAME
-from seito.session import Settings, Status
+from seito.session import Settings, Status, TimerLevel
 from seito.srs import Progress
 from seito.store import Mode, Store, StoreError
 
@@ -883,8 +883,8 @@ def test_progress_after_the_first_session(qapp, window):
     dialog = window.progress_dialog
     table = dialog.table
     assert table.isVisible() and table.rowCount() == 1
-    cells = [table.item(0, column).text() for column in range(5)]
-    assert cells == ["2026-10-06 09:00", "Range 1-2", "2", "0", "100%"]
+    cells = [table.item(0, column).text() for column in range(6)]
+    assert cells == ["2026-10-06 09:00", "Range 1-2", "2", "0", "0", "100%"]
 
     assert table.editTriggers() == QAbstractItemView.EditTrigger.NoEditTriggers
     item = table.item(0, 1)
@@ -1349,6 +1349,430 @@ def test_unreadable_words_show_a_message(window, ctx, monkeypatch):
 
 
 # ----------------------------------------------------------------------
+# Answer timer
+# ----------------------------------------------------------------------
+
+
+def activate(widget: QWidget) -> None:
+    widget.activateWindow()
+    QApplication.processEvents()
+    assert widget.isActiveWindow()
+
+
+def start_timed(
+    window: ui_qt.MainWindow,
+    start: int,
+    end: int,
+    level: TimerLevel = TimerLevel.MEDIUM,
+) -> ui_qt.StudyPage:
+    """Turn the timer on at `level` and start a range drill."""
+    page = window.start_page
+    click_text(page.timer_check)
+    pick(page.timer_box, labels.TIMER_LEVELS[level])
+    start_range(window, start, end)
+    study = window.study_page
+    # An inactive window holds the timer, so nothing would ever run out.
+    assert window.isActiveWindow()
+    assert study.countdown.running
+    return study
+
+
+def run_out(page: ui_qt.StudyPage, ticker, seconds: float) -> None:
+    """Let `seconds` pass and tick, before the real timer gets a turn."""
+    ticker.advance(seconds)
+    page.tick()
+
+
+def test_timer_box_follows_the_check(window):
+    page = window.start_page
+    check, box = page.timer_check, page.timer_box
+    assert not check.isChecked() and not box.isEnabled()
+    assert box.currentText() == "Medium, 10 s"
+    items = [box.itemText(index) for index in range(box.count())]
+    assert items == ["Easy, 15 s", "Medium, 10 s", "Hard, 5 s"]
+    assert check.toolTip() == labels.TIMER_HINT
+    assert box.accessibleName() == labels.TIMER_LEVEL_TITLE
+    click_text(check)
+    assert check.isChecked() and box.isEnabled()
+    click_text(check)
+    assert not box.isEnabled()
+
+
+def test_timer_row_shows_in_every_mode(window):
+    page = window.start_page
+    for mode in (Mode.RANGE, Mode.DIFFICULT, Mode.SRS):
+        click_text(page.mode_buttons[mode])
+        assert page.timer_check.isVisibleTo(page)
+        assert page.timer_box.isVisibleTo(page)
+
+
+def test_timer_choice_is_saved_and_restored(qapp, window, ctx):
+    page = window.start_page
+    click_text(page.timer_check)
+    pick(page.timer_box, "Hard, 5 s")
+    shortcut(window, "Ctrl+Q")
+    saved = Settings.from_dict(ctx.store.load_settings())
+    assert saved.timer and saved.timer_level is TimerLevel.HARD
+    again = _open_window(qapp, ctx)
+    try:
+        page = again.start_page
+        assert page.timer_check.isChecked() and page.timer_box.isEnabled()
+        assert page.timer_box.currentText() == "Hard, 5 s"
+    finally:
+        _close_window(qapp, again)
+
+
+def test_wheel_leaves_the_timer_level_alone_until_it_has_focus(window):
+    page = window.start_page
+    box = page.timer_box
+    click_text(page.timer_check)
+    page.start_button.setFocus()
+    event = wheel(box, 1)
+    assert box.currentText() == "Medium, 10 s" and not event.isAccepted()
+    box.setFocus()
+    wheel(box, 1)
+    assert box.currentText() == "Hard, 5 s"
+
+
+def test_start_page_fits_without_scrolling(qapp, window):
+    window.resize(820, 800)
+    qapp.processEvents()
+    page = window.start_page
+    assert page.mode is Mode.SRS and page.timer_row.isVisible()
+    assert page.scroller.verticalScrollBar().maximum() == 0
+
+
+def test_timer_bar_hidden_without_timer(window):
+    start_range(window, 1, 3)
+    page = window.study_page
+    assert page.countdown is None
+    assert not page.timer_bar.isVisibleTo(page)
+    assert not page._tick_timer.isActive()
+    answer(window, "ちがう")
+    assert page.countdown is None and page.session.late == 0
+
+
+def test_timer_works_in_every_mode(demo_window, ticker):
+    page = demo_window.start_page
+    click_text(page.timer_check)
+    for mode in (Mode.SRS, Mode.DIFFICULT, Mode.RANGE):
+        click_text(page.mode_buttons[mode])
+        click(page.start_button)
+        study = demo_window.study_page
+        assert study.session.mode is mode
+        assert study.timer_bar.isVisible()
+        run_out(study, ticker, 10)
+        assert study.session.late == 1
+        click(study.stop_button)
+        results = demo_window.results_page
+        assert results.values["late"].text() == "1"
+        click(results.continue_button)
+
+
+def test_time_out_counts_late_and_asks_again(window, ctx, ticker):
+    page = start_timed(window, 1, 5)
+    session = page.session
+    word = session.current
+    assert page.timer_bar.isVisible() and page.timer_bar.value() == 1000
+    run_out(page, ticker, 9.9)
+    assert session.late == 0 and page.prompt_label.text() == word.english
+    run_out(page, ticker, 0.1)
+
+    assert session.late == 1 and session.mistakes == 0 and session.done == 0
+    assert page.verdict_label.text() == "Too slow"
+    for widget in (page.verdict_label, page.feedback_card):
+        assert widget.property("state") == "late"
+    assert page.expected_label.property("state") == "late"
+    assert page.expected_label.text() == word.display
+    assert page.previous_label.text() == word.english
+    assert page.answer_label.text() == "Nothing sent in time"
+    assert page.mistakes_label.text() == "0 mistakes, 1 late"
+    assert page.count_label.text() == "0 / 5"
+    assert page.answer_edit.text() == "" and page.answer_edit.hasFocus()
+    progress = ctx.store.get_progress(word.id)
+    assert (progress.seen, progress.correct, progress.late) == (1, 0, 1)
+
+    # The next word gets the full time; the late one comes back later and
+    # isn't graded again.
+    assert session.current != word
+    assert page.countdown.remaining() == 10 and page.timer_bar.value() == 1000
+    assert word.id in answer_all(window)
+    assert ctx.store.get_progress(word.id) == progress
+    assert page.countdown is None and not page._tick_timer.isActive()
+
+
+def test_time_out_clears_text_and_preedit(qapp, window, ticker):
+    # A blinking cursor would make two pictures of the field differ.
+    flash = qapp.cursorFlashTime()
+    qapp.setCursorFlashTime(0)
+    try:
+        page = start_timed(window, 1, 3)
+        edit = page.answer_edit
+        empty = edit.grab().toImage()
+        ime_commit(edit, "いく")
+        QApplication.sendEvent(edit, QInputMethodEvent("か", []))
+        QApplication.processEvents()
+        assert edit.text() == "いく" and edit.grab().toImage() != empty
+        run_out(page, ticker, 10)
+        assert page.session.late == 1
+        assert edit.text() == "" and edit.grab().toImage() == empty
+        press(edit, Qt.Key.Key_Return)
+        assert page.session.answers == 1
+    finally:
+        qapp.setCursorFlashTime(flash)
+
+
+def test_last_word_time_out_comes_back(window, ticker):
+    page = start_timed(window, 1, 1)
+    session = page.session
+    word = session.current
+    for late in (1, 2):
+        run_out(page, ticker, 10)
+        assert session.late == late and session.current == word
+        assert window.stack.currentWidget() is page
+        assert page.prompt_label.text() == word.english
+        assert page.verdict_label.text() == "Too slow"
+        assert page.countdown.remaining() == 10
+        assert page._tick_timer.isActive()
+    answer(window, word.kana)
+    results = window.results_page
+    assert window.stack.currentWidget() is results
+    assert results.values["late"].text() == "2"
+    assert results.values["percent"].text() == "33%"
+
+
+def test_timer_turns_red(window, ticker):
+    page = start_timed(window, 1, 3)
+    bar = page.timer_bar
+
+    def chunk_color() -> str:
+        return bar.grab().toImage().pixelColor(4, bar.height() // 2).name()
+
+    run_out(page, ticker, 6.9)
+    assert bar.property("state") == "normal" and bar.value() == 310
+    assert chunk_color() == window.theme.accent
+    run_out(page, ticker, 0.2)
+    assert bar.property("state") == "low" and bar.value() == 290
+    assert chunk_color() == window.theme.bad
+    answer(window, page.session.current.kana)
+    assert bar.property("state") == "normal" and bar.value() == 1000
+
+
+def test_timer_restarts_for_each_word(window, ticker):
+    page = start_timed(window, 1, 5)
+    session = page.session
+    run_out(page, ticker, 6)
+    assert page.countdown.remaining() == 4
+    answer(window, session.current.kana)
+    assert page.countdown.remaining() == 10
+    run_out(page, ticker, 6)
+    answer(window, "ちがう")
+    assert page.countdown.remaining() == 10
+    # A blank Enter answers nothing, so the time runs on.
+    run_out(page, ticker, 6)
+    press(page.answer_edit, Qt.Key.Key_Return)
+    assert page.countdown.remaining() == 4
+    run_out(page, ticker, 4)
+    assert session.late == 1 and page.countdown.remaining() == 10
+
+
+def test_enter_before_time_out_answers(window, ticker):
+    page = start_timed(window, 1, 3)
+    session = page.session
+    word = session.current
+    ime_commit(page.answer_edit, word.kana)
+    # Out of time, but the timer hasn't ticked since.
+    ticker.advance(10)
+    press(page.answer_edit, Qt.Key.Key_Return)
+    assert session.done == 1 and session.late == 0
+    assert page.verdict_label.text() == "Correct"
+    assert page.countdown.remaining() == 10
+
+
+def test_timer_runs_on_its_own(window, ticker):
+    page = start_timed(window, 1, 3, TimerLevel.HARD)
+    assert page._tick_timer.isActive() and page._tick_timer.interval() == 50
+    ticker.advance(5)
+    deadline = time.monotonic() + 3
+    while page.session.late == 0 and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert page.verdict_label.text() == "Too slow"
+    assert page.countdown.remaining() == 5
+
+
+def test_timer_pauses_while_progress_words_or_message_open(window, ticker):
+    page = start_timed(window, 1, 5)
+    countdown = page.countdown
+    run_out(page, ticker, 4)
+    openers = {
+        "progress": window.open_progress,
+        "words": window.open_words,
+        "message": lambda: window.show_message("Heading", "Body"),
+    }
+    for name, open_window in openers.items():
+        open_window()
+        assert countdown.paused and not page._tick_timer.isActive()
+        run_out(page, ticker, 30)
+        # Back to the main window with the other one still open.
+        activate(window)
+        run_out(page, ticker, 30)
+        assert countdown.paused and countdown.remaining() == 6
+        assert page.session.late == 0
+        if name == "message":
+            click_ok(window)
+        else:
+            click(getattr(window, f"{name}_dialog").close_button)
+        # Offscreen, closing a window doesn't activate the main one.
+        activate(window)
+        assert countdown.running and page._tick_timer.isActive()
+        assert countdown.remaining() == 6
+    run_out(page, ticker, 6)
+    assert page.session.late == 1
+
+
+def test_timer_pauses_when_the_window_is_inactive(window, ticker):
+    page = start_timed(window, 1, 3)
+    countdown = page.countdown
+    run_out(page, ticker, 3)
+    other = QWidget()
+    other.show()
+    try:
+        activate(other)
+        assert not window.isActiveWindow() and countdown.paused
+        run_out(page, ticker, 60)
+        assert page.session.late == 0 and countdown.remaining() == 7
+    finally:
+        other.close()
+        other.deleteLater()
+    activate(window)
+    assert countdown.running
+    run_out(page, ticker, 7)
+    assert page.session.late == 1
+
+
+def test_time_out_requests_the_late_sound(window, ctx, ticker, monkeypatch):
+    played = []
+    for name in ("play_correct", "play_incorrect", "play_late"):
+        monkeypatch.setattr(
+            ctx.sounds, name, lambda name=name: played.append(name),
+        )
+    page = start_timed(window, 1, 3)
+    run_out(page, ticker, 10)
+    assert played == ["play_late"]
+    answer(window, page.session.current.kana)
+    assert played == ["play_late", "play_correct"]
+
+
+def test_time_out_save_failure(
+    window, ctx, ticker, monkeypatch, callback_errors,
+):
+    page = start_timed(window, 1, 3)
+    session = page.session
+    word = session.current
+    real = ctx.store.save_progress
+
+    def broken(progress):
+        raise StoreError("disk full")
+
+    monkeypatch.setattr(ctx.store, "save_progress", broken)
+    run_out(page, ticker, 10)
+    assert "disk full" in message_text(window)
+    assert callback_errors == []
+    # The same word, with the full time again once the message is closed.
+    assert session.current == word and session.late == 0
+    assert page.countdown.paused and page.countdown.remaining() == 10
+    click_ok(window)
+    monkeypatch.setattr(ctx.store, "save_progress", real)
+    activate(window)
+    run_out(page, ticker, 10)
+    assert session.late == 1
+    assert ctx.store.get_progress(word.id).late == 1
+
+
+def test_time_out_error_leaves_the_next_word_its_time(
+    window, ticker, monkeypatch,
+):
+    page = start_timed(window, 1, 5)
+    session = page.session
+    verdict = labels.verdict
+
+    def broken(result):
+        monkeypatch.setattr(labels, "verdict", verdict)
+        raise RuntimeError("verdict broke")
+
+    monkeypatch.setattr(labels, "verdict", broken)
+    ticker.advance(10)
+    with pytest.raises(RuntimeError, match="verdict broke"):
+        page.tick()
+    assert session.late == 1
+    # Not still run out, which would time the next word out at once.
+    assert page.countdown.remaining() == 10
+    page.tick()
+    assert session.late == 1
+
+
+def test_timer_stops_with_the_session(qapp, window, ticker):
+    page = start_timed(window, 1, 5)
+    answer(window, page.session.current.kana)
+    click(page.stop_button)
+    assert window.stack.currentWidget() is window.results_page
+    assert page.countdown is None and not page._tick_timer.isActive()
+
+    click(window.results_page.continue_button)
+    click(window.start_page.start_button)
+    assert page.countdown.running and page._tick_timer.isActive()
+    # Stopped before any answer: straight back to the start page.
+    click(page.stop_button)
+    assert window.stack.currentWidget() is window.start_page
+    assert page.countdown is None and not page._tick_timer.isActive()
+    activate(window)
+    assert not page._tick_timer.isActive()
+
+    click(window.start_page.start_button)
+    assert page._tick_timer.isActive()
+    window.close()
+    qapp.processEvents()
+    assert page.countdown is None and not page._tick_timer.isActive()
+
+
+def test_late_shows_on_results_progress_and_words(window, ticker):
+    page = start_timed(window, 1, 2)
+    word = page.session.current
+    run_out(page, ticker, 10)
+    answer_all(window)
+
+    results = window.results_page
+    assert window.stack.currentWidget() is results
+    values = {key: label.text() for key, label in results.values.items()}
+    assert values == {
+        "words": "2",
+        "first_try": "1",
+        "answers": "3",
+        "mistakes": "0",
+        "late": "1",
+        "percent": "66%",
+    }
+
+    click(results.progress_button)
+    dialog = window.progress_dialog
+    assert dialog.stats.tiles["late"].value_label.text() == "1"
+    table = dialog.table
+    titles = [
+        table.horizontalHeaderItem(column).text()
+        for column in range(table.columnCount())
+    ]
+    assert titles == list(labels.HISTORY_COLUMNS)
+    cells = [table.item(0, column).text() for column in range(6)]
+    assert cells[1:] == ["Range 1-2", "2", "0", "1", "66%"]
+    click(dialog.close_button)
+
+    click(results.words_button)
+    words = window.words_dialog
+    row = shown_row(words, shown(words, "#").index(str(word.id)))
+    assert row["Accuracy"] == "0% (0/0/1)"
+
+
+# ----------------------------------------------------------------------
 # Layout
 # ----------------------------------------------------------------------
 
@@ -1489,12 +1913,14 @@ def _background(widget: QWidget) -> QColor:
 
 
 def _assert_readable(theme: ui_qt.Theme) -> None:
-    for foreground in (theme.text, theme.muted, theme.good, theme.bad):
+    foregrounds = (theme.text, theme.muted, theme.good, theme.bad, theme.warn)
+    for foreground in foregrounds:
         for background in (theme.window, theme.card):
             assert ui_qt.contrast(foreground, background) >= 4.5
     assert ui_qt.contrast(theme.on_accent, theme.accent) >= 4.5
     assert ui_qt.contrast(theme.good, theme.good_soft) >= 4.5
     assert ui_qt.contrast(theme.bad, theme.bad_soft) >= 4.5
+    assert ui_qt.contrast(theme.warn, theme.warn_soft) >= 4.5
 
 
 def test_light_theme(window, qapp):

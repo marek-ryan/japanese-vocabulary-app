@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from seito import APP_ID, APP_NAME, __version__
@@ -29,11 +30,14 @@ from seito.paths import platform_data_dir, resolve_data_dir
 from seito.session import (
     AnswerResult,
     Clock,
+    Countdown,
     InvalidRange,
     Overview,
     Session,
     SessionError,
     Settings,
+    Ticker,
+    TimerLevel,
     WordRow,
     build_overview,
     build_word_rows,
@@ -80,6 +84,7 @@ class AppContext:
     settings: Settings
     demo: bool = False
     clock: Clock = datetime.now
+    ticker: Ticker = monotonic
     argv: list[str] = field(default_factory=lambda: [APP_NAME.lower()])
     app_id: str = APP_ID
     active_session: Session | None = None
@@ -127,11 +132,14 @@ class AppContext:
         end_text: str,
         *,
         strict: bool = True,
+        timer: bool | None = None,
+        timer_level: TimerLevel | None = None,
     ) -> Settings:
         """The start page's choices, on top of the saved settings.
 
         The From and To fields are only read for a range drill. Raises
         InvalidRange, or with `strict` off keeps the saved range instead.
+        A timer choice left as None keeps the saved one.
         """
         settings = replace(
             self.settings,
@@ -139,6 +147,10 @@ class AppContext:
             length=length,
             categories=frozenset(categories),
         )
+        if timer is not None:
+            settings = replace(settings, timer=timer)
+        if timer_level is not None:
+            settings = replace(settings, timer_level=timer_level)
         if mode is Mode.RANGE:
             try:
                 start, end = parse_range(start_text, end_text, self.words)
@@ -190,6 +202,22 @@ class AppContext:
             else:
                 self.sounds.play_incorrect()
         return result
+
+    def time_out(self, session: Session) -> AnswerResult | None:
+        """Count the word on screen late and play the late sound.
+
+        Returns None once the session is over. Raises StoreError if
+        progress can't be saved.
+        """
+        result = session.time_out()
+        if result is not None:
+            self.sounds.play_late()
+        return result
+
+    def countdown(self, session: Session) -> Countdown | None:
+        """A countdown for each word of `session`, or None untimed."""
+        seconds = session.settings.timer_seconds
+        return None if seconds is None else Countdown(seconds, self.ticker)
 
     def history(self) -> list[SessionRecord]:
         """Finished sessions, oldest first."""
@@ -438,8 +466,23 @@ def seed_demo(
     days: int = 28,
     seed: int = 2026,
 ) -> None:
-    """Fill an empty store with a few weeks of believable study history."""
-    rng = random.Random(seed)
+    """Fill an empty store with a few weeks of believable study history.
+
+    The last evening ends with two timed drills, so late answers show too.
+    """
+    # One commit for the lot: one per answer takes seconds on a real disk.
+    with store.transaction():
+        _seed_history(store, words, today, days, random.Random(seed))
+        _seed_timed(store, words, random.Random(seed + 1))
+
+
+def _seed_history(
+    store: Store,
+    words: WordList,
+    today: date,
+    days: int,
+    rng: random.Random,
+) -> None:
     daily = Settings(categories=frozenset({1}), length=20)
     drills = {
         days - 3: Settings(mode=Mode.RANGE, range_start=1, range_end=10),
@@ -448,31 +491,69 @@ def seed_demo(
         5: Settings(mode=Mode.RANGE, range_start=31, range_end=50),
     }
     stopped_early_on = 9
-    # One commit for the lot: one per answer takes seconds on a real disk.
-    with store.transaction():
-        for back in range(days, 0, -1):
-            if back not in drills and rng.random() < 0.25:
+    for back in range(days, 0, -1):
+        if back not in drills and rng.random() < 0.25:
+            continue
+        start = datetime.combine(today - timedelta(days=back), time(19))
+        clock = _DemoClock(
+            start + timedelta(minutes=rng.randint(0, 150)), rng,
+        )
+        plans = [daily, drills[back]] if back in drills else [daily]
+        for plan in plans:
+            try:
+                session = start_session(
+                    words, store, plan, clock=clock, rng=rng,
+                )
+            except SessionError:
                 continue
-            start = datetime.combine(today - timedelta(days=back), time(19))
-            clock = _DemoClock(
-                start + timedelta(minutes=rng.randint(0, 150)), rng,
-            )
-            plans = [daily, drills[back]] if back in drills else [daily]
-            for plan in plans:
-                try:
-                    session = start_session(
-                        words, store, plan, clock=clock, rng=rng,
-                    )
-                except SessionError:
-                    continue
-                asked: set[int] = set()
-                while (word := session.current) is not None:
-                    if back == stopped_early_on and session.answers >= 6:
-                        session.stop()
-                        break
-                    _demo_answer(session, word, word.id in asked, rng)
-                    asked.add(word.id)
-                clock.now += timedelta(minutes=rng.randint(5, 40))
+            asked: set[int] = set()
+            while (word := session.current) is not None:
+                if back == stopped_early_on and session.answers >= 6:
+                    session.stop()
+                    break
+                _demo_answer(session, word, word.id in asked, rng)
+                asked.add(word.id)
+            clock.now += timedelta(minutes=rng.randint(5, 40))
+
+
+def _seed_timed(store: Store, words: WordList, rng: random.Random) -> None:
+    """Two timed drills after the last session, with some answers too slow.
+
+    They have their own random numbers, so the history before them is the
+    same with or without them.
+    """
+    history = store.sessions()
+    if not history:
+        return
+    clock = _DemoClock(
+        history[-1].finished + timedelta(minutes=rng.randint(20, 40)), rng,
+    )
+    drills = (
+        (
+            Settings(
+                mode=Mode.DIFFICULT, length=10,
+                timer=True, timer_level=TimerLevel.HARD,
+            ),
+            0.25,
+        ),
+        (
+            Settings(mode=Mode.RANGE, range_start=1, range_end=20, timer=True),
+            0.12,
+        ),
+    )
+    for plan, too_slow in drills:
+        try:
+            session = start_session(words, store, plan, clock=clock, rng=rng)
+        except SessionError:
+            continue
+        asked: set[int] = set()
+        while (word := session.current) is not None:
+            if rng.random() < too_slow:
+                session.time_out()
+            else:
+                _demo_answer(session, word, word.id in asked, rng)
+            asked.add(word.id)
+        clock.now += timedelta(minutes=rng.randint(5, 40))
 
 
 # ----------------------------------------------------------------------

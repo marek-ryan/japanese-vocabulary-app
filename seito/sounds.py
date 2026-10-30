@@ -16,6 +16,7 @@ from seito.paths import SOUNDS_DIR
 
 CORRECT_FILE = "correct.mp3"
 INCORRECT_FILE = "incorrect.mp3"
+LATE_FILE = "late.wav"
 
 log = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ def _import_pygame() -> Any:
 
 
 class Sounds:
-    """Plays the correct and incorrect sounds, one at a time."""
+    """Plays the correct, incorrect and late sounds, one at a time."""
 
     def __init__(
         self, directory: Path = SOUNDS_DIR, enabled: bool = True,
@@ -60,7 +61,7 @@ class Sounds:
         # A reserved channel means each new sound cuts off the previous one.
         pygame.mixer.set_reserved(1)
         self._channel = pygame.mixer.Channel(0)
-        for name in (CORRECT_FILE, INCORRECT_FILE):
+        for name in (CORRECT_FILE, INCORRECT_FILE, LATE_FILE):
             try:
                 self._sounds[name] = pygame.mixer.Sound(str(directory / name))
             except (pygame.error, FileNotFoundError) as error:
@@ -77,6 +78,9 @@ class Sounds:
 
     def play_incorrect(self) -> None:
         self._play(INCORRECT_FILE)
+
+    def play_late(self) -> None:
+        self._play(LATE_FILE)
 
     def close(self) -> None:
         """Release the audio device."""

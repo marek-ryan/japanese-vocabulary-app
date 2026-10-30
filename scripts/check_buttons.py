@@ -3,8 +3,9 @@
 Each scenario launches the real app (`main.py --ui gtk` or `--ui qt`) on a
 private Xvfb display and drives it the way a person would, through XTest:
 clicks on the center of every button and on the text of every check box
-and radio label, typing, Enter, Escape, the mouse wheel and closing the
-window. A screenshot is saved after every action.
+and radio label, the timer's switch and drop-down, typing, Enter, Escape,
+the mouse wheel and closing the window. A screenshot is saved after every
+action.
 
 Widgets are found by a small read-only probe that a generated
 sitecustomize loads into the app process. It reports where everything is
@@ -267,6 +268,13 @@ def _gtk_describe(
                 logical.width, logical.height,
             ]
         return info
+    if isinstance(widget, Gtk.Switch):
+        return {"kind": "switch", "text": "", "checked": widget.get_active()}
+    if isinstance(widget, Gtk.DropDown):
+        item = widget.get_selected_item()
+        return {"kind": "choice", "text": item.get_string() if item else ""}
+    if isinstance(widget, Gtk.ProgressBar):
+        return {"kind": "bar", "text": "", "value": widget.get_fraction()}
     if isinstance(widget, Gtk.Button):
         return {"kind": "button", "text": widget.get_label() or ""}
     if isinstance(widget, Gtk.SpinButton):
@@ -384,10 +392,12 @@ def _qt_describe(widget: Any) -> dict[str, Any] | None:
     from PySide6.QtWidgets import (
         QAbstractSpinBox,
         QCheckBox,
+        QComboBox,
         QDialog,
         QLabel,
         QLineEdit,
         QMessageBox,
+        QProgressBar,
         QPushButton,
         QRadioButton,
         QSpinBox,
@@ -427,6 +437,12 @@ def _qt_describe(widget: Any) -> dict[str, Any] | None:
         }
     if isinstance(widget, QPushButton):
         return {"kind": "button", "text": _plain(widget.text())}
+    if isinstance(widget, QComboBox):
+        return {"kind": "choice", "text": widget.currentText()}
+    if isinstance(widget, QProgressBar):
+        span = widget.maximum() - widget.minimum()
+        filled = (widget.value() - widget.minimum()) / span if span else 0.0
+        return {"kind": "bar", "text": "", "value": filled}
     if isinstance(widget, QSpinBox):
         option = QStyleOptionSpinBox()
         widget.initStyleOption(option)
@@ -630,19 +646,50 @@ class UiMap:
                 return int(match[1]), int(match[2])
         return None
 
-    def mistakes(self, snap: Snapshot) -> int | None:
+    def _counts(self, snap: Snapshot) -> tuple[int, int] | None:
+        """Mistakes and late answers, from "3 mistakes, 2 late"."""
         for label in snap.all("label", page="study"):
-            match = re.fullmatch(r"(\d+) mistakes?", label.text)
+            match = re.fullmatch(
+                r"(\d+) mistakes?(?:, (\d+) late)?", label.text,
+            )
             if match:
-                return int(match[1])
+                return int(match[1]), int(match[2] or 0)
         return None
+
+    def mistakes(self, snap: Snapshot) -> int | None:
+        counts = self._counts(snap)
+        return counts[0] if counts else None
+
+    def late(self, snap: Snapshot) -> int | None:
+        counts = self._counts(snap)
+        return counts[1] if counts else None
 
     def verdict(self, snap: Snapshot) -> str | None:
         label = snap.find(
             "label", page="study",
-            where=lambda label: label.text in ("Correct", "Wrong"),
+            where=lambda label: label.text in ("Correct", "Wrong", TOO_SLOW),
         )
         return label.text if label else None
+
+    def categories(self, snap: Snapshot) -> list[Widget]:
+        return snap.all(
+            "check", page="start", where=lambda box: box.text != TIMER,
+        )
+
+    def timer_toggle(self, snap: Snapshot) -> Widget | None:
+        raise NotImplementedError
+
+    def timer_choice(self, snap: Snapshot) -> Widget | None:
+        return snap.find("choice", page="start", name=TIME_PER_WORD)
+
+    def timer_bar(self, snap: Snapshot) -> Widget | None:
+        """The bar under the prompt. The one above it counts the words."""
+        prompt = self.prompt(snap)
+        if prompt is None:
+            return None
+        return snap.find(
+            "bar", page="study", where=lambda bar: bar.rect.y > prompt.rect.y,
+        )
 
     def results_title(self, snap: Snapshot) -> str | None:
         raise NotImplementedError
@@ -672,27 +719,36 @@ class UiMap:
         shown = (
             snap.find("spin", page="start") is not None,
             self.entry(snap, "From") is not None,
-            snap.find("check", page="start") is not None,
+            bool(self.categories(snap)),
+            self.timer_toggle(snap) is not None,
         )
         return shown == MODE_CONTROLS[mode], ", ".join(
             f"{name} {'shown' if on else 'hidden'}"
             for name, on in zip(
-                ("length", "range", "categories"), shown, strict=True,
+                ("length", "range", "categories", "timer"), shown,
+                strict=True,
             )
         )
 
 
-# Length, range and category controls each mode needs.
+# Length, range, category and timer controls each mode needs.
 MODE_CONTROLS = {
-    "srs": (True, False, True),
-    "range": (False, True, False),
-    "difficult": (True, False, False),
+    "srs": (True, False, True, True),
+    "range": (False, True, False, True),
+    "difficult": (True, False, False, True),
 }
 # The mode names on the start page, the same in both toolkits.
 MODES = {
     "srs": "Spaced repetition (SRS)", "range": "Word range",
     "difficult": "Difficult words",
 }
+# The timer's controls, its default and quickest times, and its verdict.
+TIMER = "Timer"
+TIME_PER_WORD = "Time per word"
+TIMER_DEFAULT = "Medium, 10 s"
+TIMER_HARD = "Hard, 5 s"
+HARD_SECONDS = 5
+TOO_SLOW = "Too slow"
 
 
 class GtkUi(UiMap):
@@ -714,6 +770,9 @@ class GtkUi(UiMap):
     def results_title(self, snap: Snapshot) -> str | None:
         status = snap.find("status", page="results")
         return status.text if status else None
+
+    def timer_toggle(self, snap: Snapshot) -> Widget | None:
+        return snap.find("switch", page="start")
 
     def progress_rows(self, snap: Snapshot) -> int | None:
         if snap.find("status", "No sessions yet", dialog="Progress"):
@@ -746,6 +805,9 @@ class QtUi(UiMap):
     def results_title(self, snap: Snapshot) -> str | None:
         label = snap.find("label", page="results", role="title")
         return label.text if label else None
+
+    def timer_toggle(self, snap: Snapshot) -> Widget | None:
+        return snap.find("check", TIMER, page="start")
 
     def progress_rows(self, snap: Snapshot) -> int | None:
         empty = snap.find(
@@ -1464,7 +1526,8 @@ class Worker:
         )
 
     def study_state(self, snap: Snapshot) -> tuple[Any, ...]:
-        return self.ui.page(snap), self.ui.done(snap), self.ui.mistakes(snap)
+        ui = self.ui
+        return ui.page(snap), ui.done(snap), ui.mistakes(snap), ui.late(snap)
 
     def answer(self, text: str | None, submit: str, control: str) -> Snapshot:
         """Type an answer and send it with Enter or the Submit button.
@@ -1569,6 +1632,7 @@ class Worker:
             self.choose_mode(mode, f"mode radio: {mode}")
         self.check_boxes()
         self.length_controls()
+        self.timer_controls()
 
         rows = self.open_progress(ui.start_progress, "Progress button (start)")
         self.close_progress("button")
@@ -1622,7 +1686,9 @@ class Worker:
         )
 
         self.choose_mode("srs")
+        self.toggle_timer("timer switch on again")
         self.start("click", "Start button")
+        self.time_out()
         self.answer(None, "enter", "answer + Enter")
         self.press(
             "study", "Stop", "Stop button (after answers)",
@@ -1631,6 +1697,7 @@ class Worker:
         self.press(
             "results", "Continue", "Continue button", self.on_start_page,
         )
+        self.toggle_timer("timer switch off again")
 
         self.difficult_session()
         self.choose_mode("srs")
@@ -1647,7 +1714,7 @@ class Worker:
     def check_boxes(self) -> None:
         """Click the text of every category check box, twice."""
         boxes = sorted(
-            self.snap().all("check", page="start"), key=lambda box: box.rect.y,
+            self.ui.categories(self.snap()), key=lambda box: box.rect.y,
         )
         for check in boxes:
             name = check.text.split(" (")[0]
@@ -1694,6 +1761,89 @@ class Worker:
             "session length typed", typed, f"typed 5, Enter: value {now}",
             self.shot("length typed"),
         )
+
+    def timer_controls(self) -> None:
+        """The timer's switch and time per word: on, Hard, then off."""
+        ui = self.ui
+        toggle = self.reveal(ui.timer_toggle, "timer switch")
+        choice = self.need(ui.timer_choice, "time per word")
+        self.record(
+            "timer off by default",
+            toggle.checked is False and not choice.sensitive
+            and choice.text == TIMER_DEFAULT,
+            f"switch {'on' if toggle.checked else 'off'}, time per word "
+            f"{choice.text!r}, "
+            f"{'enabled' if choice.sensitive else 'grayed out'}",
+        )
+        self.toggle_timer("timer switch on")
+        action = self.click(self.reveal(ui.timer_choice, "time per word"))
+        # Hard is the last in the list. GTK opens the list with no row
+        # focused and Qt on Medium, so Down would land on different rows.
+        time.sleep(0.5)
+        self.x.key("End")
+        self.x.key("Return")
+        chosen, now = self.wait_state(ui.timer_choice, "text", TIMER_HARD)
+        self.record(
+            "time per word drop-down", chosen,
+            f"{action}, End, Enter: {now!r}", self.shot("time per word"),
+        )
+        self.toggle_timer("timer switch off")
+
+    def toggle_timer(self, control: str) -> None:
+        """Click the timer's switch. The time per word follows it."""
+        ui = self.ui
+        toggle = self.reveal(ui.timer_toggle, "timer switch")
+        on = not toggle.checked
+        ink = self.click_text(toggle)
+        flipped, snap = self.wait(
+            lambda snap: state(ui.timer_toggle(snap), "checked") == on,
+        )
+        choice = ui.timer_choice(snap)
+        follows = state(choice, "sensitive") == on
+        self.record(
+            control, flipped and follows,
+            f"clicked {toggle.describe()} ({ink:.0%} ink): timer "
+            f"{'on' if on else 'off'}{'' if flipped else ' NOT reached'}, "
+            f"time per word "
+            f"{'enabled' if state(choice, 'sensitive') else 'grayed out'}",
+            self.shot(control),
+        )
+        if not flipped:
+            raise StepFailed(f"{control} did nothing")
+
+    def time_out(self) -> None:
+        """Type an answer, don't send it, and let the time run out."""
+        ui = self.ui
+        entry = self.need(
+            lambda snap: snap.find("entry", page="study"), "answer field",
+        )
+        prompt = self.need(ui.prompt, "prompt").text
+        full = self.need(ui.timer_bar, "timer bar")
+        if not entry.focus:
+            self.click(entry)
+        self.x.type_text("zzz")
+        before = full.value or 0.0
+        after = self.need(ui.timer_bar, "timer bar").value or 0.0
+        self.record(
+            "timer bar drains", before > after,
+            f"{before:.2f} -> {after:.2f} of the time left",
+        )
+        late, snap = self.wait(
+            lambda snap: ui.late(snap) == 1, timeout=HARD_SECONDS + 3,
+        )
+        field = snap.find("entry", page="study")
+        previous = snap.beside("Previous word", page="study")
+        self.record(
+            "time runs out",
+            late and ui.verdict(snap) == TOO_SLOW
+            and state(field, "text") == "" and previous == prompt,
+            f"{prompt!r}: typed 'zzz', not sent: verdict "
+            f"{ui.verdict(snap)!r}, late {ui.late(snap)}, answer field "
+            f"{state(field, 'text')!r}, previous word {previous!r}",
+            self.shot("time out"),
+        )
+        if not late:
+            raise StepFailed("the time never ran out")
 
     def range_error(self) -> None:
         """From larger than To must bring up an error that can be closed."""
