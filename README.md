@@ -113,9 +113,11 @@ py -m venv .venv
 ```sh
 sudo apt install python3-venv libxcb-cursor0 fonts-noto-cjk
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt PySide6-Essentials
+.venv/bin/pip install -r requirements.txt "PySide6-Essentials!=6.12.0"
 .venv/bin/python main.py
 ```
+
+PySide6 6.12.0 crashes on Python 3.10 and 3.11 on Linux, so pip skips it.
 
 In a venv, run the commands in this README with `.venv/bin/python` (`.venv\Scripts\python` on Windows) in place of `python`.
 
