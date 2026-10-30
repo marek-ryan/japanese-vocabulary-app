@@ -30,7 +30,10 @@ DEFAULT_LENGTH = 20
 MIN_LENGTH = 1
 MAX_LENGTH = 100
 NEW_PER_DAY = 10
-REQUEUE_GAP = 3
+# A word that has to come back is asked again after this many others,
+# picked at random each time so its return can't be predicted.
+MIN_REQUEUE_GAP = 2
+MAX_REQUEUE_GAP = 7
 
 # ASCII digits only, once normalize() has folded full-width ones: int()
 # alone would also take "1_0" and Arabic-Indic digits.
@@ -406,6 +409,7 @@ class Session:
         review_count: int,
         practised: frozenset[int] = frozenset(),
         clock: Clock = datetime.now,
+        rng: random.Random | None = None,
     ) -> None:
         self.words = words
         self.store = store
@@ -417,6 +421,7 @@ class Session:
         self.total = len(queue)
         self.started = clock()
         self._clock = clock
+        self._rng = rng or random.Random()
         self._queue = list(queue)
         self._asked: set[int] = set()
         self._attempted: set[int] = set()
@@ -492,7 +497,7 @@ class Session:
         self._asked.add(word.id)
         self._answers += 1
         if borrowed:
-            self._queue.insert(min(REQUEUE_GAP, len(self._queue)), word)
+            self._requeue(word)
         elif matched is not None:
             self._attempted.add(word.id)
             self._done += 1
@@ -501,7 +506,7 @@ class Session:
         else:
             self._attempted.add(word.id)
             self._mistakes += 1
-            self._queue.insert(min(REQUEUE_GAP, len(self._queue)), word)
+            self._requeue(word)
 
         finished = not self._queue
         if finished:
@@ -522,6 +527,11 @@ class Session:
         if self._summary is not None:
             return self._summary
         return self._finish(completed=False)
+
+    def _requeue(self, word: Word) -> None:
+        """Put the word back a few places on, or last if fewer are left."""
+        gap = self._rng.randint(MIN_REQUEUE_GAP, MAX_REQUEUE_GAP)
+        self._queue.insert(min(gap, len(self._queue)), word)
 
     def _finish(self, completed: bool) -> SessionSummary:
         """End the session and add it to the history.
@@ -749,4 +759,5 @@ def start_session(
         review_count=review_count,
         practised=practised,
         clock=clock,
+        rng=rng,
     )

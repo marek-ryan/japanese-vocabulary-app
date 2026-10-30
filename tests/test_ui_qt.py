@@ -1136,7 +1136,8 @@ def test_words_sort_numbers_as_numbers(demo_window):
     # New words come last, the rest by percent, ties in rank order.
     assert cells[len(answered):] == ["-"] * (len(cells) - len(answered))
     percents = [int(text.split("%")[0]) for text in answered]
-    assert {0, 100} <= set(percents) and len(set(percents)) > 3
+    # 100 next to two-digit values tells a numeric sort from a text one.
+    assert 100 in percents and min(percents) < 50 and len(set(percents)) > 3
     ranks = [int(text) for text in shown(dialog, "#")[:len(answered)]]
     pairs = list(zip(percents, ranks, strict=True))
     assert pairs == sorted(pairs)

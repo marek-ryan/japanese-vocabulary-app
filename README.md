@@ -13,7 +13,7 @@ It runs on Linux with GTK 4 and libadwaita, and on Windows with Qt. Progress sta
 - **Word range** drills any stretch of the list by rank, both ends included, in random order.
 - **Difficult words** drills the words you get right less than 70% of the time, the weakest when they don't all fit. The first answer to each counts toward its accuracy, so practice can take a word off the list.
 - Type the answer in kana or kanji and press Enter. The next word shows right away. The previous one stays on screen with its correct form, in large type if you got it wrong.
-- A missed word comes back after three others until it is typed right. Only the first try counts for its schedule.
+- A missed word comes back after two to seven others, picked at random, until it is typed right. Only the first try counts for its schedule.
 - Hiragana and katakana count the same, as do full-width and half-width characters. Spaces around the answer are ignored and an empty Enter does nothing.
 - Some prompts fit more than one word: "who" takes 誰 or どなた, "breakfast" 朝ご飯 or 朝食. SRS never puts two of them in one session. Any of them counts as right, but if you typed the other one, the asked word comes back until you type it, and its answer stays hidden.
 - Stop ends a session early and keeps the answers so far, as does closing the window.
@@ -149,7 +149,7 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
     env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-471 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+474 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
 `python scripts/check_buttons.py` clicks through every control of both versions, apart from the Words window, on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 

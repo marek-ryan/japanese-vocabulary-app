@@ -6,6 +6,8 @@ import pytest
 
 from seito import labels
 from seito.session import (
+    MAX_REQUEUE_GAP,
+    MIN_REQUEUE_GAP,
     InvalidRange,
     NothingToStudy,
     SessionError,
@@ -36,6 +38,17 @@ def answer_all(session, clock=None):
         session.submit(word.kana)
         if clock is not None:
             clock.advance(seconds=5)
+
+
+def gap_after(session, answer):
+    """Answer the current word, then count the words asked before it returns."""
+    word = session.current
+    session.submit(answer)
+    gap = 0
+    while session.current != word:
+        session.submit(session.current.kana)
+        gap += 1
+    return gap
 
 
 def asked_order(session):
@@ -186,21 +199,30 @@ def test_range_grades_only_new_or_due_words(words, store, clock):
 def test_missed_word_comes_back_later(words, store, clock):
     session = begin(words, store, clock, RANGE_1_10)
     missed = session.current
-    result = session.submit("まちがい")
-    assert not result.correct
-    assert session.current != missed
-
-    gap = 0
-    while session.current != missed:
-        session.submit(session.current.kana)
-        gap += 1
-    assert gap == 3
+    assert MIN_REQUEUE_GAP <= gap_after(session, "まちがい") <= MAX_REQUEUE_GAP
     retry = session.submit(missed.kana)
     assert retry.correct and not retry.first_attempt
     answer_all(session)
     assert session.summary.answers == 11
     assert session.summary.mistakes == 1
     assert session.summary.first_try == 9
+
+
+def test_missed_word_comes_back_at_a_random_gap(words, store, clock):
+    gaps = {
+        gap_after(begin(words, store, clock, RANGE_1_10, seed), "まちがい")
+        for seed in range(100)
+    }
+    assert gaps == set(range(MIN_REQUEUE_GAP, MAX_REQUEUE_GAP + 1))
+
+
+def test_missed_word_comes_back_last_when_few_are_left(words, store, clock):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=3)
+    for seed in range(20):
+        session = begin(words, store, clock, settings, seed)
+        missed = session.current
+        assert gap_after(session, "まちがい") == 2
+        assert session.submit(missed.kana).finished
 
 
 def test_last_word_missed_comes_straight_back(words, store, clock):
@@ -285,6 +307,20 @@ def test_partner_spelling_is_right_but_the_asked_word_comes_back(
     summary = session.summary
     assert (summary.words, summary.answers, summary.mistakes) == (1, 2, 0)
     assert summary.first_try == 1
+
+
+def test_partner_spelling_brings_the_word_back_at_a_random_gap(
+    words, store, clock,
+):
+    settings = Settings(mode=Mode.RANGE, range_start=390, range_end=400)
+    gaps = {
+        gap_after(session, "つま")
+        for seed in range(300)
+        if (session := begin(words, store, clock, settings, seed)).current.id
+        == 395
+    }
+    assert len(gaps) > 1
+    assert gaps <= set(range(MIN_REQUEUE_GAP, MAX_REQUEUE_GAP + 1))
 
 
 def test_sibling_already_credited_brings_the_other_word_back(
