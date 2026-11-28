@@ -86,6 +86,7 @@ from seito.session import (  # noqa: E402
 )
 from seito.srs import Progress  # noqa: E402
 from seito.store import Mode, Store, StoreError  # noqa: E402
+from seito.words import Word  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 SHOTS = os.environ.get("SEITO_SHOTS")
@@ -1594,6 +1595,86 @@ def test_progress_from_the_results_page(ui):
     ui.key("Escape")
     ui.wait_for_no_dialog()
     assert ui.page() == "results"
+
+
+# ----------------------------------------------------------------------
+# Missed words
+# ----------------------------------------------------------------------
+
+
+def due_tile(ui) -> str:
+    return ui.window.start_stats["due"].get_label()
+
+
+def stop_and_continue(ui) -> None:
+    ui.click(ui.window.stop_button)
+    ui.wait_for_page("results")
+    ui.click(ui.window.continue_button)
+    ui.wait_for_page("start")
+
+
+def start_srs(ui) -> None:
+    window = ui.window
+    assert window.mode_checks[Mode.SRS].get_active()
+    ui.click(window.start_button)
+    ui.wait_for_page("study")
+
+
+def miss_then_stop(ui) -> Word:
+    """Miss the first word of a new SRS lesson, stop and return the word."""
+    start_srs(ui)
+    word = ui.window.session.current
+    ui.answer("ちがう")
+    stop_and_continue(ui)
+    return word
+
+
+def test_missed_word_is_due_again_after_stop(ui):
+    window = ui.window
+    assert due_tile(ui) == "0"
+    word = miss_then_stop(ui)
+    assert due_tile(ui) == "1"
+
+    start_srs(ui)
+    subtitle = window.title_widget.get_subtitle()
+    assert subtitle == "Spaced repetition: 1 review, 9 new"
+    assert window.session.current == word
+    assert window.prompt_label.get_label() == word.english
+
+
+def test_missed_word_typed_right_later_is_due_tomorrow(ui, clock):
+    window = ui.window
+    word = miss_then_stop(ui)
+    start_srs(ui)
+    ui.answer(word.kana)
+    assert window.feedback_status.get_label() == "Correct"
+    progress = window.ctx.store.get_progress(word.id)
+    assert progress.due == clock().date() + timedelta(days=1)
+    assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 1)
+
+    stop_and_continue(ui)
+    assert due_tile(ui) == "0"
+    start_srs(ui)
+    assert window.title_widget.get_subtitle() == "Spaced repetition: 9 new"
+    assert word.id not in window.session.gradable
+
+
+def test_time_out_then_stop_keeps_the_word_due_today(ui, clock, ticker):
+    window = ui.window
+    window.timer_switch.set_active(True)
+    start_srs(ui)
+    assert window.is_active() and window.countdown.running
+    word = window.session.current
+    run_out(ui, ticker)
+    assert window.session.late == 1
+    stop_and_continue(ui)
+    progress = window.ctx.store.get_progress(word.id)
+    assert progress.due == clock().date()
+    assert (progress.seen, progress.late) == (1, 1)
+    assert due_tile(ui) == "1"
+
+    start_srs(ui)
+    assert window.session.current == word
 
 
 # ----------------------------------------------------------------------

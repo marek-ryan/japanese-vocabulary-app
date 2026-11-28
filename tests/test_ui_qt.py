@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -54,6 +55,7 @@ from seito.paths import DB_NAME
 from seito.session import Settings, Status, TimerLevel
 from seito.srs import Progress
 from seito.store import Mode, Store, StoreError
+from seito.words import Word
 
 REPO = Path(__file__).resolve().parents[1]
 LEFT = Qt.MouseButton.LeftButton
@@ -1522,12 +1524,14 @@ def test_time_out_counts_late_and_asks_again(window, ctx, ticker):
     progress = ctx.store.get_progress(word.id)
     assert (progress.seen, progress.correct, progress.late) == (1, 0, 1)
 
-    # The next word gets the full time; the late one comes back later and
-    # isn't graded again.
+    # The next word gets the full time; the late one comes back later, isn't
+    # graded again and is due tomorrow once typed right.
     assert session.current != word
     assert page.countdown.remaining() == 10 and page.timer_bar.value() == 1000
     assert word.id in answer_all(window)
-    assert ctx.store.get_progress(word.id) == progress
+    assert ctx.store.get_progress(word.id) == replace(
+        progress, due=progress.due + timedelta(days=1),
+    )
     assert page.countdown is None and not page._tick_timer.isActive()
 
 
@@ -1800,6 +1804,83 @@ def test_late_shows_on_results_progress_and_words(window, ticker):
     words = window.words_dialog
     row = shown_row(words, shown(words, "#").index(str(word.id)))
     assert row["Accuracy"] == "0% (0/0/1)"
+
+
+# ----------------------------------------------------------------------
+# Missed words
+# ----------------------------------------------------------------------
+
+
+def due_tile(window: ui_qt.MainWindow) -> str:
+    return window.start_page.stats["due"].value_label.text()
+
+
+def stop_and_continue(window: ui_qt.MainWindow) -> None:
+    click(window.study_page.stop_button)
+    assert window.stack.currentWidget() is window.results_page
+    click(window.results_page.continue_button)
+    assert window.stack.currentWidget() is window.start_page
+
+
+def miss_then_stop(window: ui_qt.MainWindow) -> Word:
+    """Miss the first word of a new SRS lesson, stop and return the word."""
+    page = window.start_page
+    assert page.mode is Mode.SRS
+    click(page.start_button)
+    word = window.study_page.session.current
+    answer(window, "ちがう")
+    stop_and_continue(window)
+    return word
+
+
+def test_missed_word_is_due_again_after_stop(window):
+    assert due_tile(window) == "0"
+    word = miss_then_stop(window)
+    assert due_tile(window) == "1"
+
+    click(window.start_page.start_button)
+    study = window.study_page
+    assert study.mode_label.text() == "Spaced repetition: 1 review, 9 new"
+    assert study.session.current == word
+    assert study.prompt_label.text() == word.english
+
+
+def test_missed_word_typed_right_later_is_due_tomorrow(window, ctx, clock):
+    word = miss_then_stop(window)
+    click(window.start_page.start_button)
+    study = window.study_page
+    answer(window, word.kana)
+    assert study.verdict_label.text() == "Correct"
+    progress = ctx.store.get_progress(word.id)
+    assert progress.due == clock().date() + timedelta(days=1)
+    assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 1)
+
+    stop_and_continue(window)
+    assert due_tile(window) == "0"
+    click(window.start_page.start_button)
+    assert study.mode_label.text() == "Spaced repetition: 9 new"
+    assert word.id not in study.session.gradable
+
+
+def test_time_out_then_stop_keeps_the_word_due_today(
+    window, ctx, clock, ticker,
+):
+    page = window.start_page
+    click_text(page.timer_check)
+    click(page.start_button)
+    study = window.study_page
+    assert study.countdown.running
+    word = study.session.current
+    run_out(study, ticker, 10)
+    assert study.session.late == 1
+    stop_and_continue(window)
+    progress = ctx.store.get_progress(word.id)
+    assert progress.due == clock().date()
+    assert (progress.seen, progress.late) == (1, 1)
+    assert due_tile(window) == "1"
+
+    click(page.start_button)
+    assert study.session.current == word
 
 
 # ----------------------------------------------------------------------

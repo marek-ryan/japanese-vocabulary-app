@@ -426,7 +426,8 @@ def feedback_words(
     """The answer to show for `result`, and the others that also fit.
 
     An answer that spelled another word with the same prompt shows
-    nothing: the asked word comes back, and the next try is graded.
+    nothing: the asked word comes back, and the next try counts as the
+    first.
     """
     if result.borrowed:
         return None, []

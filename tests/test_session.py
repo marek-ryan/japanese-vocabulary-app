@@ -24,8 +24,8 @@ from seito.session import (
     start_session,
     word_row_matches,
 )
-from seito.srs import Progress
-from seito.store import Mode, StoreError
+from seito.srs import Outcome, Progress, review
+from seito.store import Mode, Store, StoreError
 
 RANGE_1_10 = Settings(mode=Mode.RANGE, range_start=1, range_end=10)
 
@@ -243,6 +243,7 @@ def test_only_the_first_attempt_is_graded(words, store, clock):
     session = begin(words, store, clock, settings)
     first = session.submit("いいえ")
     assert first.graded and first.first_attempt
+    assert store.get_progress(1).due == clock().date()
     second = session.submit("いく")
     assert second.correct and not second.graded
     progress = store.get_progress(1)
@@ -802,6 +803,330 @@ def test_no_difficult_words_yet(words, store, clock):
 
 
 # ----------------------------------------------------------------------
+# Missed words
+# ----------------------------------------------------------------------
+
+SRS_5 = Settings(length=5)
+
+
+def miss_then_stop(words, store, clock, settings=SRS_5):
+    """Miss the first word of a new session, stop it and return the word."""
+    session = begin(words, store, clock, settings)
+    word = session.current
+    session.submit("まちがい")
+    session.stop()
+    return word
+
+
+def test_missed_word_stays_due_today_until_typed_right(words, store, clock):
+    today = clock().date()
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    missed_at = clock()
+    session.submit("まちがい")
+    progress = store.get_progress(1)
+    assert progress.due == today and progress.relearning_on(today)
+
+    clock.advance(minutes=1)
+    retry = session.submit(session.current.kana)
+    assert retry.correct and not retry.graded and retry.finished
+    progress = store.get_progress(1)
+    assert progress.due == today + timedelta(days=1)
+    assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 1)
+    assert progress.last_reviewed == missed_at
+
+
+def test_stopped_lesson_leaves_the_missed_word_due_today(words, store, clock):
+    today = clock().date()
+    word = miss_then_stop(words, store, clock)
+    assert build_overview(words, store, Settings(), today).due == 1
+    rows = {row.word.id: row for row in build_word_rows(words, store, today)}
+    assert rows[word.id].status is Status.DUE
+
+    clock.advance(hours=1)
+    session = begin(words, store, clock, SRS_5)
+    assert session.review_count == 1
+    assert session.current == word
+
+
+def test_retry_in_a_later_lesson_grades_nothing(words, store, clock):
+    word = miss_then_stop(words, store, clock)
+    missed = store.get_progress(word.id)
+    clock.advance(hours=1)
+    session = begin(words, store, clock, SRS_5)
+    result = session.submit(word.kana)
+    assert result.word == word and result.correct
+    assert result.first_attempt and not result.graded
+    tomorrow = clock().date() + timedelta(days=1)
+    assert store.get_progress(word.id) == replace(missed, due=tomorrow)
+    assert session.stop().first_try == 1
+
+
+def test_wrong_retry_in_a_later_lesson_changes_nothing(words, store, clock):
+    word = miss_then_stop(words, store, clock)
+    missed = store.get_progress(word.id)
+    clock.advance(hours=1)
+    session = begin(words, store, clock, Settings(length=10))
+    result = session.submit("まちがい")
+    assert result.word == word and not result.correct
+    assert result.first_attempt and not result.graded
+    assert store.get_progress(word.id) == missed
+    gap = 0
+    while session.current != word:
+        session.submit(session.current.kana)
+        gap += 1
+    assert MIN_REQUEUE_GAP <= gap <= MAX_REQUEUE_GAP
+    assert session.stop().mistakes == 1
+
+
+def test_late_retry_in_a_later_lesson_changes_nothing(words, store, clock):
+    word = miss_then_stop(words, store, clock)
+    missed = store.get_progress(word.id)
+    clock.advance(hours=1)
+    session = begin(words, store, clock, SRS_5)
+    result = session.time_out()
+    assert result.word == word and result.late
+    assert result.first_attempt and not result.graded
+    assert store.get_progress(word.id) == missed
+    assert session.late == 1
+
+
+def test_borrowed_answer_does_not_settle_a_missed_word(words, store, clock):
+    today = clock().date()
+    settings = Settings(mode=Mode.RANGE, range_start=395, range_end=395)
+    word = miss_then_stop(words, store, clock, settings)
+    assert word.japanese == "女"
+    missed = store.get_progress(395)
+
+    session = begin(words, store, clock, settings)
+    borrowed = session.submit("つま")
+    assert borrowed.borrowed and not borrowed.graded
+    assert store.get_progress(395) == missed
+    last = session.submit("おんな")
+    assert last.first_attempt and not last.graded and last.finished
+    assert store.get_progress(395).due == today + timedelta(days=1)
+
+
+def test_missed_word_is_a_retry_in_a_range_drill(words, store, clock):
+    word = miss_then_stop(words, store, clock)
+    missed = store.get_progress(word.id)
+    settings = Settings(
+        mode=Mode.RANGE, range_start=word.id, range_end=word.id + 2,
+    )
+    session = begin(words, store, clock, settings)
+    assert session.review_count == 1 and word.id in session.gradable
+    graded = {}
+    while (current := session.current) is not None:
+        graded[current.id] = session.submit(current.kana).graded
+    assert graded == {word.id: False, word.id + 1: True, word.id + 2: True}
+    tomorrow = clock().date() + timedelta(days=1)
+    assert store.get_progress(word.id) == replace(missed, due=tomorrow)
+
+
+def test_missed_word_is_a_retry_in_a_difficult_drill(words, store, clock):
+    today = clock().date()
+    store.save_progress(learned(40, today, seen=5, correct=2, wrong=3))
+    word = miss_then_stop(words, store, clock)
+    assert word.id == 40
+    missed = store.get_progress(40)
+
+    session = begin(words, store, clock, Settings(mode=Mode.DIFFICULT))
+    assert 40 in session.gradable and 40 not in session.practiced
+    result = session.submit(word.kana)
+    assert result.first_attempt and not result.graded
+    tomorrow = today + timedelta(days=1)
+    assert store.get_progress(40) == replace(missed, due=tomorrow)
+
+
+def test_practiced_words_are_unaffected(words, store, clock):
+    resting = learned(
+        11, clock().date() + timedelta(days=3), seen=4, correct=2, wrong=2,
+    )
+    store.save_progress(resting)
+    session = begin(words, store, clock, Settings(mode=Mode.DIFFICULT))
+    assert session.practiced == {11}
+    session.submit("まちがい")
+    practiced = store.get_progress(11)
+    assert practiced == replace(resting, seen=5, wrong=3)
+    assert not practiced.relearning
+    assert not session.submit(words.get(11).kana).graded
+    assert store.get_progress(11) == practiced
+
+
+def test_two_windows_grade_a_missed_word_once(words, store, clock, data_dir):
+    today = clock().date()
+    store.save_progress(learned(5, today))
+    settings = Settings(length=1, categories=frozenset())
+    with Store(data_dir) as other:
+        first = begin(words, store, clock, settings)
+        second = begin(words, other, clock, settings)
+        word = first.current
+        assert first.submit("まちがい").graded
+        missed = store.get_progress(5)
+
+        assert not second.submit("まちがい").graded
+        assert other.get_progress(5) == missed
+        assert not second.submit(word.kana).graded
+        settled = replace(missed, due=today + timedelta(days=1))
+        assert store.get_progress(5) == settled
+
+        assert not first.submit(word.kana).graded
+        assert store.get_progress(5) == settled
+
+
+def test_two_windows_settle_once(words, store, clock, data_dir):
+    today = clock().date()
+    store.save_progress(learned(5, today))
+    settings = Settings(length=1, categories=frozenset())
+    with Store(data_dir) as other:
+        first = begin(words, store, clock, settings)
+        second = begin(words, other, clock, settings)
+        word = first.current
+        first.submit("まちがい")
+        assert not second.submit(word.kana).graded
+        settled = store.get_progress(5)
+        assert settled.due == today + timedelta(days=1)
+
+        first.submit("まちがい")
+        assert not first.submit(word.kana).graded
+        assert store.get_progress(5) == settled
+
+
+def test_second_window_does_not_grade_a_word_graded_first(
+    words, store, clock, data_dir,
+):
+    store.save_progress(learned(1, clock().date()))
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    with Store(data_dir) as other:
+        first = begin(words, store, clock, settings)
+        second = begin(words, other, clock, settings)
+        assert first.submit(first.current.kana).graded
+        graded = store.get_progress(1)
+        assert graded.reps == 3
+
+        result = second.submit("まちがい")
+        assert result.first_attempt and not result.graded
+        assert other.get_progress(1) == graded
+
+
+def test_second_window_cannot_undo_a_settle(words, store, clock, data_dir):
+    store.save_progress(learned(1, clock().date()))
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    with Store(data_dir) as other:
+        first = begin(words, store, clock, settings)
+        second = begin(words, other, clock, settings)
+        word = first.current
+        first.submit("まちがい")
+        first.submit(word.kana)
+        settled = store.get_progress(1)
+        assert settled.due == clock().date() + timedelta(days=1)
+
+        result = second.submit("まちがい")
+        assert result.first_attempt and not result.graded
+        assert other.get_progress(1) == settled
+
+
+def test_practiced_word_missed_in_another_window_is_a_retry(
+    words, store, clock,
+):
+    clock.now = datetime(2026, 10, 6, 23, 50)
+    resting = learned(
+        11, date(2026, 10, 9), seen=4, correct=2, wrong=2,
+    )
+    store.save_progress(resting)
+    session = begin(words, store, clock, Settings(mode=Mode.DIFFICULT))
+    assert session.practiced == {11}
+
+    # Another window misses it after midnight.
+    clock.now = datetime(2026, 10, 7, 0, 5)
+    missed = review(resting, Outcome.WRONG, clock())
+    store.save_progress(missed)
+    assert not session.submit("まちがい").graded
+    assert store.get_progress(11) == missed
+    assert not session.submit(words.get(11).kana).graded
+    assert store.get_progress(11) == replace(missed, due=date(2026, 10, 8))
+
+
+def test_missed_word_typed_right_after_midnight(words, store, clock):
+    clock.now = datetime(2026, 10, 6, 23, 58)
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    session.submit("まちがい")
+    clock.now = datetime(2026, 10, 7, 0, 1)
+    retry = session.submit(word.kana)
+    assert retry.correct and not retry.graded
+    progress = store.get_progress(1)
+    assert progress.due == date(2026, 10, 7)
+    assert not progress.relearning
+
+    later = begin(words, store, clock, settings)
+    assert later.review_count == 1
+    assert later.submit(word.kana).graded
+    assert store.get_progress(1).reps == 1
+
+
+def test_unsettled_miss_from_yesterday_is_graded_normally(
+    words, store, clock,
+):
+    word = miss_then_stop(words, store, clock)
+    clock.advance(days=1)
+    session = begin(words, store, clock, SRS_5)
+    assert session.review_count == 1 and session.current == word
+    assert session.submit(word.kana).graded
+    progress = store.get_progress(word.id)
+    assert (progress.seen, progress.correct, progress.reps) == (2, 1, 1)
+
+
+def test_old_rule_miss_stays_due_tomorrow(words, store, clock):
+    today = clock().date()
+    old = Progress(
+        7, interval=1, ease=2.3, due=today + timedelta(days=1),
+        last_reviewed=clock(), seen=3, correct=2, wrong=1,
+    )
+    store.save_progress(old)
+    assert not old.relearning
+    assert build_overview(words, store, Settings(), today).due == 0
+    session = begin(words, store, clock, SRS_5)
+    assert session.review_count == 0
+    assert 7 not in asked_order(session)
+    assert store.get_progress(7) == old
+
+
+def test_missed_word_wins_the_review_cut(words, store, clock):
+    today = clock().date()
+    for word_id in range(1, 6):
+        store.save_progress(learned(word_id, today - timedelta(days=5)))
+    store.save_progress(learned(10, today))
+    range_10 = Settings(mode=Mode.RANGE, range_start=10, range_end=10)
+    miss_then_stop(words, store, clock, range_10)
+    session = begin(
+        words, store, clock, Settings(length=3, categories=frozenset()),
+    )
+    assert session.review_count == 3
+    assert 10 in asked_order(session)
+
+
+def test_failed_save_of_a_settle_leaves_the_word(
+    words, store, clock, monkeypatch,
+):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    session.submit("まちがい")
+    missed = store.get_progress(1)
+    fail_once(monkeypatch, store, "save_progress")
+    with pytest.raises(StoreError):
+        session.submit(word.kana)
+    assert session.current == word
+    assert (session.answers, session.done, session.mistakes) == (1, 0, 1)
+    assert store.get_progress(1) == missed
+
+    assert session.submit(word.kana).finished
+    assert store.get_progress(1).due == clock().date() + timedelta(days=1)
+
+
+# ----------------------------------------------------------------------
 # Settings and overview
 # ----------------------------------------------------------------------
 
@@ -1130,7 +1455,7 @@ def test_time_out_grades_the_first_attempt_late(words, store, clock):
     assert session.time_out().graded
     progress = store.get_progress(5)
     assert (progress.interval, progress.reps, progress.ease) == (1, 0, 2.3)
-    assert progress.due == today + timedelta(days=1)
+    assert progress.due == today
     assert (progress.seen, progress.correct, progress.late) == (3, 2, 1)
 
 

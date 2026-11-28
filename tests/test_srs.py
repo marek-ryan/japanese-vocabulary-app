@@ -11,6 +11,7 @@ from seito.srs import (
     Progress,
     next_interval,
     practice,
+    relearn,
     review,
 )
 
@@ -66,7 +67,7 @@ def test_wrong_answer_starts_over():
     missed = review(learned, WRONG, NOW)
     assert (missed.interval, missed.reps) == (1, 0)
     assert missed.ease == pytest.approx(DEFAULT_EASE - 0.2)
-    assert missed.due == NOW.date() + timedelta(days=1)
+    assert missed.due == NOW.date()
     again = review(missed, RIGHT, NOW + timedelta(days=1))
     assert again.interval == 1
 
@@ -145,12 +146,12 @@ def test_imported_words_are_not_introduced_again():
     assert review(imported, RIGHT, NOW).introduced is None
 
 
-def test_late_answer_is_due_tomorrow_and_keeps_ease():
+def test_late_answer_stays_due_today_and_keeps_ease():
     learned = answer_streak([True, False, True, True])
     late = review(learned, LATE, NOW)
     assert (late.interval, late.reps, late.ease) == (1, 0, learned.ease)
     assert learned.ease < DEFAULT_EASE
-    assert late.due == NOW.date() + timedelta(days=1)
+    assert late.due == NOW.date()
     assert late.last_reviewed == NOW.replace(microsecond=0)
     assert (late.seen, late.correct, late.wrong, late.late) == (
         learned.seen + 1, learned.correct, learned.wrong, 1,
@@ -174,3 +175,45 @@ def test_practice_counts_a_late_answer_only():
     after = practice(learned, LATE)
     assert (after.seen, after.correct, after.wrong, after.late) == (4, 3, 0, 1)
     assert replace(after, seen=learned.seen, late=0) == learned
+
+
+def test_relearn_makes_a_missed_word_due_the_next_day():
+    missed = review(answer_streak([True] * 3), WRONG, NOW)
+    settled = relearn(missed)
+    assert settled == replace(missed, due=NOW.date() + timedelta(days=1))
+    assert not settled.relearning
+
+
+def test_relearn_leaves_a_settled_word_alone():
+    right = answer_streak([True] * 3)
+    old_rule = replace(
+        review(right, WRONG, NOW), due=NOW.date() + timedelta(days=1),
+    )
+    settled = relearn(review(right, LATE, NOW))
+    for progress in (right, old_rule, settled):
+        assert relearn(progress) == progress
+
+
+def test_relearning_only_after_a_miss_that_day():
+    learned = answer_streak([True] * 3)
+    today = NOW.date()
+    for outcome in (WRONG, LATE):
+        missed = review(learned, outcome, NOW)
+        assert missed.relearning_on(today)
+        # Still not typed right the next day, but not missed on that day.
+        assert missed.relearning
+        assert not missed.relearning_on(today + timedelta(days=1))
+
+    not_relearning = [
+        review(learned, RIGHT, NOW),
+        replace(
+            review(learned, WRONG, NOW), due=today + timedelta(days=1),
+        ),
+        practice(learned, WRONG),
+        Progress(1, reps=2, due=today, last_reviewed=NOW),
+        Progress(1),
+        Progress(1, last_reviewed=NOW),
+    ]
+    for progress in not_relearning:
+        assert not progress.relearning
+        assert not progress.relearning_on(today)

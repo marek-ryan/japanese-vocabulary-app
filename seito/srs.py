@@ -1,9 +1,10 @@
 """SM-2 scheduling, counted in calendar days.
 
 A correct answer is graded as SM-2 quality 4, which leaves the ease where it
-is. A wrong answer starts the word over: due tomorrow, ease down by 0.2.
-A late answer, one whose time ran out, also starts the word over but keeps
-its ease, and counts against its accuracy like a wrong one.
+is. A wrong answer starts the word over with its ease down by 0.2, and it
+stays due that day until it is typed right. A late answer, one whose time
+ran out, does the same but keeps its ease, and counts against its accuracy
+like a wrong one.
 """
 
 from __future__ import annotations
@@ -51,6 +52,24 @@ class Progress:
         return self.due is None or self.due <= today
 
     @property
+    def relearning(self) -> bool:
+        """Missed at its last review and not typed right since."""
+        return (
+            self.reps == 0
+            and self.last_reviewed is not None
+            and self.due is not None
+            and self.due <= self.last_reviewed.date()
+        )
+
+    def relearning_on(self, day: date) -> bool:
+        """True if the word was missed on `day` and not typed right since."""
+        return (
+            self.relearning
+            and self.last_reviewed is not None
+            and self.last_reviewed.date() == day
+        )
+
+    @property
     def accuracy(self) -> float | None:
         return self.correct / self.seen if self.seen else None
 
@@ -89,18 +108,20 @@ def review(progress: Progress, outcome: Outcome, now: datetime) -> Progress:
         )
         reps = progress.reps + 1
         ease = progress.ease
+        due = today + timedelta(days=interval)
     else:
         interval = FIRST_INTERVAL
         reps = 0
         ease = progress.ease
         if outcome is Outcome.WRONG:
             ease = round(max(progress.ease - EASE_PENALTY, MIN_EASE), 2)
+        due = today
     return replace(
         _counted(progress, outcome),
         interval=interval,
         reps=reps,
         ease=ease,
-        due=today + timedelta(days=interval),
+        due=due,
         last_reviewed=now.replace(microsecond=0),
         introduced=today if progress.seen == 0 else progress.introduced,
     )
@@ -109,6 +130,19 @@ def review(progress: Progress, outcome: Outcome, now: datetime) -> Progress:
 def practice(progress: Progress, outcome: Outcome) -> Progress:
     """Count an answer towards a word's accuracy and leave its schedule."""
     return _counted(progress, outcome)
+
+
+def relearn(progress: Progress) -> Progress:
+    """Settle a missed word typed right: due the day after the miss.
+
+    Nothing else changes, as a retry is not a review.
+    """
+    missed = progress.last_reviewed
+    if not progress.relearning or missed is None:
+        return progress
+    return replace(
+        progress, due=missed.date() + timedelta(days=FIRST_INTERVAL),
+    )
 
 
 def _counted(progress: Progress, outcome: Outcome) -> Progress:

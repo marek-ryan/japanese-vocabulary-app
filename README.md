@@ -13,7 +13,7 @@ It runs on Linux with GTK 4 and libadwaita, and on Windows with Qt. Progress sta
 - **Word range** drills any stretch of the list by rank, both ends included, in random order.
 - **Difficult words** drills the words you get right less than 70% of the time, the weakest when they don't all fit. The first answer to each counts toward its accuracy, so practice can take a word off the list.
 - Type the answer in kana or kanji and press Enter. The next word shows right away. The previous one stays on screen with its correct form, in large type if you got it wrong.
-- A missed word comes back after two to seven others, picked at random, until it is typed right. Only the first try counts for its schedule.
+- A missed word comes back after two to seven others, picked at random, until it is typed right. Only the first try each day is graded. Stop before it is typed right and the word stays due today, so the next SRS session asks it again.
 - The timer is off by default and works in all three modes. Each word gets 15 seconds on Easy, 10 on Medium (the default) or 5 on Hard. A bar under the prompt runs down, turns red for the last 3 seconds and holds while the window is in the background or a dialog is open.
 - When the time runs out, anything typed but not sent is dropped and the answer counts as late. A late word comes back like a missed one. Late answers are counted apart from mistakes, but never as right, so a word you keep running out of time on ends up among the difficult words.
 - Hiragana and katakana count the same, as do full-width and half-width characters. Spaces around the answer are ignored and an empty Enter does nothing.
@@ -33,8 +33,9 @@ SM-2, counted in calendar days:
 
 - The first right answer makes a word due again in 1 day, the second in 6. After that the interval is multiplied by the word's ease and rounded up, up to 365 days.
 - Ease starts at 2.5. A right answer leaves it where it is (SM-2 quality 4), so intervals don't run away.
-- A wrong answer starts the word over: due tomorrow, ease down by 0.2, never below 1.3.
-- A late answer starts the word over too, but leaves its ease alone.
+- A wrong answer starts the word over: ease down by 0.2, never below 1.3. It stays due today until it is typed right, then it is due tomorrow. Tries in between don't change its schedule or accuracy.
+- A late answer does the same, but leaves its ease alone.
+- A word still not typed right by midnight is an ordinary review the next day.
 - A word is due for the whole of its day, so a morning session finds everything due that day.
 - Range and difficult drills only move words that are new or already due. Extra practice never pushes a review further out.
 
@@ -154,7 +155,7 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
     env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-571 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+600 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
 `python scripts/check_buttons.py` clicks through every control of both versions, apart from the Words window, on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 

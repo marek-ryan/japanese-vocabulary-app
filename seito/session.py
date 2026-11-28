@@ -2,10 +2,13 @@
 
 A session asks every word until it is typed correctly. A missed word goes
 back into the queue a few words later. Only the first attempt at a word is
-graded. Drills grade only words that are new or due, so extra practice
-never pushes a word's schedule ahead. A difficult-words drill still counts
-the first answer to each of its other words towards that word's accuracy,
-so practice there can take a word off the difficult list.
+graded. A missed word stays due that day until it is typed right. Every
+answer to it until then, in this session or a later one that day, is a
+retry that grades nothing, and the right one makes it due the next day.
+Drills grade only words that are new or due, so extra practice never
+pushes a word's schedule ahead. A difficult-words drill still counts the
+first answer to each of its other words towards that word's accuracy, so
+practice there can take a word off the difficult list.
 
 With the timer on, a word whose time runs out counts as late, not wrong,
 and comes back a few words later like a missed one.
@@ -26,7 +29,7 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
-from seito.srs import Outcome, Progress, practice, review
+from seito.srs import Outcome, Progress, practice, relearn, review
 from seito.store import Mode, SessionRecord, Store
 from seito.words import CATEGORY_NAMES, Word, WordList, normalize
 
@@ -470,8 +473,10 @@ class AnswerResult:
     `matched` is the word the answer spelled. `borrowed` means it is
     another word with the same English prompt: the answer is right but
     changed nothing, and `word` comes back. Its answer must not be shown
-    then, as the next try is graded as the first. `late` means time ran out
-    before anything was sent, so `answer` is empty.
+    then, as the next try counts as the first. `late` means time ran out
+    before anything was sent, so `answer` is empty. `graded` is False for a
+    retry of a word missed earlier today, and when another window graded the
+    word first.
     """
 
     word: Word
@@ -512,7 +517,9 @@ class SessionSummary:
 class Session:
     """One study session. Build it with start_session().
 
-    `gradable` words have their schedule updated on the first attempt.
+    `gradable` words are graded on their first attempt while still new or
+    due, unless they are relearning: missed earlier today and not typed
+    right since. Then every answer is a retry.
     `practiced` words only have that attempt counted towards their accuracy.
     """
 
@@ -606,11 +613,15 @@ class Session:
         # 妻 comes back and is graded on its own spelling: otherwise it could
         # be mastered without ever being typed.
         borrowed = matched is not None and matched.id != word.id
-        recorded = first_attempt and not borrowed
-        graded = recorded and word.id in self.gradable
-        if graded or (recorded and word.id in self.practiced):
-            self._record(
-                word, Outcome.RIGHT if correct else Outcome.WRONG, graded,
+        graded = False
+        if (
+            not borrowed
+            and (first_attempt or correct)
+            and word.id in self.gradable | self.practiced
+        ):
+            graded = self._record(
+                word, Outcome.RIGHT if correct else Outcome.WRONG,
+                first_attempt,
             )
 
         self._queue.pop(0)
@@ -652,9 +663,9 @@ class Session:
         if word is None:
             return None
         first_attempt = word.id not in self._attempted
-        graded = first_attempt and word.id in self.gradable
-        if graded or (first_attempt and word.id in self.practiced):
-            self._record(word, Outcome.LATE, graded)
+        graded = False
+        if first_attempt and word.id in self.gradable | self.practiced:
+            graded = self._record(word, Outcome.LATE, first_attempt=True)
 
         self._queue.pop(0)
         self._asked.add(word.id)
@@ -675,16 +686,37 @@ class Session:
             late=True,
         )
 
-    def _record(self, word: Word, outcome: Outcome, graded: bool) -> None:
-        """Save the first attempt at a word: graded, or only counted."""
-        # One transaction, so another window on the same folder can't save
-        # this word in between.
+    def _record(
+        self, word: Word, outcome: Outcome, first_attempt: bool,
+    ) -> bool:
+        """Save an answer to a word and return whether it was graded.
+
+        A first attempt is graded only while the word is still new or due,
+        as another window may have graded it since this session started. A
+        word missed today and not typed right since is relearning: any
+        answer to it is a retry, and a right one makes it due the day after
+        the miss.
+        """
+        # One transaction, so another window on the same folder can't grade
+        # or settle this word in between.
         with self.store.transaction():
             current = self.store.get_progress(word.id) or Progress(word.id)
-            self.store.save_progress(
-                review(current, outcome, self._clock()) if graded
-                else practice(current, outcome)
-            )
+            if first_attempt and word.id in self.gradable:
+                now = self._clock()
+                today = now.date()
+                if not current.relearning_on(today):
+                    if not current.is_due(today):
+                        return False
+                    self.store.save_progress(review(current, outcome, now))
+                    return True
+            elif first_attempt and not current.relearning:
+                self.store.save_progress(practice(current, outcome))
+                return False
+            # Retries don't read the clock: the demo's clock draws from its
+            # random numbers, so an extra read would change the demo history.
+            if outcome is Outcome.RIGHT and current.relearning:
+                self.store.save_progress(relearn(current))
+            return False
 
     def stop(self) -> SessionSummary:
         """End the session early. Safe to call more than once."""
@@ -792,13 +824,18 @@ def _plan_srs(
 ) -> tuple[list[Word], int, int]:
     """Due reviews first, then new words in frequency order.
 
+    When there are more reviews than room, words missed earlier today go
+    in first, then the most overdue.
+
     Words that share an English prompt, such as 女 and 妻 ("woman"), never
     share a session, so one prompt doesn't stand for two answers at once.
     The later one waits for the next session.
     """
     due = sorted(
         (item for item in progress.values() if item.is_due(today)),
-        key=lambda item: (item.due or today, item.word_id),
+        key=lambda item: (
+            not item.relearning_on(today), item.due or today, item.word_id,
+        ),
     )
     reviews = _one_per_prompt(_known_words(words, due))[:settings.length]
     rng.shuffle(reviews)

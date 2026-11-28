@@ -534,6 +534,13 @@ def test_demo_main_history_is_unchanged(words, tmp_path):
     assert sessions[:len(expected)] == expected
 
 
+def test_demo_leaves_no_missed_word_unsettled(store, words):
+    # Every demo miss is typed right that day, so each due date is the one
+    # the old rule gave and the demo history stays as it was.
+    seed_demo(store, words, today=date(2026, 10, 6))
+    assert not any(item.relearning for item in store.all_progress().values())
+
+
 def test_closing_mid_session_saves_it(fake_ui, tmp_path):
     target = tmp_path / "progress"
 
