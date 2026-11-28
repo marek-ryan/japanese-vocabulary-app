@@ -653,9 +653,11 @@ class SeitoWindow(Adw.ApplicationWindow):
         rows = Gtk.ListBox(
             selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"],
         )
+        self.result_rows: dict[str, Adw.ActionRow] = {}
         self.result_values: dict[str, Gtk.Label] = {}
         for key, title in labels.RESULT_ROWS:
             row, self.result_values[key] = _value_row(title)
+            self.result_rows[key] = row
             rows.append(row)
         column.append(rows)
 
@@ -1022,7 +1024,8 @@ class SeitoWindow(Adw.ApplicationWindow):
         self.results_page.set_description(description)
         values = labels.result_values(summary)
         for key, label in self.result_values.items():
-            label.set_label(values[key])
+            self.result_rows[key].set_visible(key in values)
+            label.set_label(values.get(key, ""))
         self.title_widget.set_subtitle("")
         self._show_page("results")
         # The stack hands the focus on to the new page. Drop it, so a fast

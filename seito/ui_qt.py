@@ -1250,13 +1250,15 @@ class ResultsPage(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(10)
+        self.names: dict[str, QLabel] = {}
         self.values: dict[str, QLabel] = {}
         for row, (key, name) in enumerate(labels.RESULT_ROWS):
             value = make_label("", "stat-value")
             value.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
-            grid.addWidget(QLabel(name), row, 0)
+            self.names[key] = QLabel(name)
+            grid.addWidget(self.names[key], row, 0)
             grid.addWidget(value, row, 1)
             self.values[key] = value
         grid.setColumnStretch(0, 1)
@@ -1294,7 +1296,10 @@ class ResultsPage(QWidget):
         self.subtitle_label.setText(text)
         values = labels.result_values(summary)
         for key, label in self.values.items():
-            label.setText(values[key])
+            shown = key in values
+            self.names[key].setVisible(shown)
+            label.setVisible(shown)
+            label.setText(values.get(key, ""))
 
 
 # ----------------------------------------------------------------------

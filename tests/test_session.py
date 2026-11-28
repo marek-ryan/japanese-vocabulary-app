@@ -1179,6 +1179,14 @@ def test_stopped_session_keeps_its_late_count(words, store, clock):
     assert store.sessions()[0].late == 1
 
 
+@pytest.mark.parametrize("timer", [False, True])
+def test_summary_knows_if_the_timer_was_on(words, store, clock, timer):
+    settings = replace(RANGE_1_10, timer=timer)
+    session = begin(words, store, clock, settings)
+    session.submit(session.current.kana)
+    assert session.stop().timed is timer
+
+
 def test_time_out_store_error_leaves_the_session(
     words, store, clock, monkeypatch,
 ):

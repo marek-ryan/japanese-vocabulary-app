@@ -154,7 +154,7 @@ xvfb-run -a -s "-screen 0 1400x1000x24" \
     env GDK_BACKEND=x11 python -m pytest tests/test_ui_gtk.py
 ```
 
-566 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
+571 tests. The Qt tests run the real window offscreen and type Japanese as IME commits. The GTK tests click and type through XTest, so they need an X server. Each test gets its own home and data folders, and an exception in any button handler fails it. CI runs them on Ubuntu and Windows.
 
 `python scripts/check_buttons.py` clicks through every control of both versions, apart from the Words window, on private Xvfb displays at two screen sizes. It needs Xvfb, dbus-daemon, python-xlib, Pillow, and GTK 4 and PySide6 in the same Python.
 

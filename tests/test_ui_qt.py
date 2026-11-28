@@ -780,6 +780,7 @@ def test_finish_then_continue_keeps_the_form(window, ctx):
     assert results.values["answers"].text() == "4"
     assert results.values["first_try"].text() == "2"
     assert results.values["percent"].text() == "75%"
+    assert not results.values["late"].isVisible()
 
     click(results.continue_button)
     page = window.start_page
@@ -1467,6 +1468,35 @@ def test_timer_works_in_every_mode(demo_window, ticker):
         results = demo_window.results_page
         assert results.values["late"].text() == "1"
         click(results.continue_button)
+
+
+def test_late_row_only_after_a_timed_session(window, ticker):
+    results = window.results_page
+    late = (results.names["late"], results.values["late"])
+    start_range(window, 1, 2)
+    answer_all(window)
+    assert not any(label.isVisible() for label in late)
+    assert results.values["mistakes"].isVisible()
+
+    click(results.continue_button)
+    start_timed(window, 1, 2)
+    answer_all(window)
+    assert all(label.isVisible() for label in late)
+    assert results.values["late"].text() == "0"
+
+    # The timer stays on for the next session.
+    click(results.continue_button)
+    start_range(window, 1, 2)
+    run_out(window.study_page, ticker, 10)
+    answer_all(window)
+    assert all(label.isVisible() for label in late)
+    assert results.values["late"].text() == "1"
+
+    click(results.continue_button)
+    click_text(window.start_page.timer_check)
+    start_range(window, 1, 2)
+    answer_all(window)
+    assert not any(label.isVisible() for label in late)
 
 
 def test_time_out_counts_late_and_asks_again(window, ctx, ticker):

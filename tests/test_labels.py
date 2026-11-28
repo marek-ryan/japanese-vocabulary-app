@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from functools import cmp_to_key
 
@@ -253,7 +254,7 @@ def test_late_on_results_and_history():
     )
     summary = SessionSummary(
         mode=Mode.SRS, total=8, words=8, answers=10, mistakes=2,
-        first_try=5, completed=True, record=record, late=3,
+        first_try=5, completed=True, record=record, late=3, timed=True,
     )
     values = labels.result_values(summary)
     assert set(values) == {key for key, _ in labels.RESULT_ROWS}
@@ -262,6 +263,19 @@ def test_late_on_results_and_history():
     assert len(cells) == len(labels.HISTORY_COLUMNS)
     assert dict(zip(labels.HISTORY_COLUMNS, cells))["Late"] == "3"
     assert cells[-1] == "50%"
+
+
+def test_results_show_late_only_for_a_timed_session():
+    untimed = SessionSummary(
+        mode=Mode.SRS, total=4, words=4, answers=5, mistakes=1,
+        first_try=3, completed=True, record=None,
+    )
+    values = labels.result_values(untimed)
+    assert "late" not in values
+    assert set(values) < {key for key, _ in labels.RESULT_ROWS}
+    timed = labels.result_values(replace(untimed, timed=True))
+    assert timed["late"] == "0"
+    assert {key: timed[key] for key in values} == values
 
 
 def test_accuracy_shows_late_only_when_there_is_some(words):

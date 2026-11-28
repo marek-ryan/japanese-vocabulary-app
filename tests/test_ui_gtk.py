@@ -1002,10 +1002,11 @@ def test_answers_with_enter_and_submit(ui):
     assert window.results_page.get_title() == "Session complete"
     values = {
         key: label.get_label() for key, label in window.result_values.items()
+        if window.result_rows[key].get_visible()
     }
     assert values == {
         "words": "3", "first_try": "2", "answers": "4", "mistakes": "1",
-        "late": "0", "percent": "75%",
+        "percent": "75%",
     }
     assert [row.answers for row in window.ctx.history()] == [4]
 
@@ -1491,6 +1492,7 @@ def test_late_shows_on_results_progress_and_words(ui, ticker):
     ui.wait_for_page("results")
     values = window.result_values
     assert values["mistakes"].get_label() == "0"
+    assert window.result_rows["late"].get_visible()
     assert values["late"].get_label() == "1"
     # The late answer isn't one of the right ones.
     assert values["percent"].get_label() == "75%"
@@ -1538,6 +1540,43 @@ def test_continue_keeps_the_settings_and_updates_the_counts(ui):
     ui.click(window.start_button)
     ui.wait_for_page("study")
     assert window.session.total == 3
+
+
+def test_late_row_only_after_a_timed_session(ui, ticker):
+    window = ui.window
+    late = window.result_rows["late"]
+
+    def finish() -> None:
+        while (word := window.session.current) is not None:
+            ui.answer(word.kana)
+        ui.wait_for_page("results")
+
+    ui.start_range(1, 2)
+    finish()
+    assert not late.get_visible()
+    assert window.result_rows["mistakes"].get_visible()
+
+    ui.click(window.continue_button)
+    ui.wait_for_page("start")
+    start_timed(ui, 1, 2)
+    finish()
+    assert late.get_visible()
+    assert window.result_values["late"].get_label() == "0"
+
+    ui.click(window.continue_button)
+    ui.wait_for_page("start")
+    start_timed(ui, 1, 2)
+    run_out(ui, ticker)
+    finish()
+    assert late.get_visible()
+    assert window.result_values["late"].get_label() == "1"
+
+    ui.click(window.continue_button)
+    ui.wait_for_page("start")
+    window.timer_switch.set_active(False)
+    ui.start_range(1, 2)
+    finish()
+    assert not late.get_visible()
 
 
 def test_progress_from_the_results_page(ui):

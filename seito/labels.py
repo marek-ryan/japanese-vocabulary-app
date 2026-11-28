@@ -159,11 +159,14 @@ def overview_values(overview: Overview) -> dict[str, str]:
 
 
 def result_values(summary: SessionSummary) -> dict[str, str]:
-    """The numbers for RESULT_ROWS."""
+    """The numbers for the RESULT_ROWS to show.
+
+    Late shows only after a timed session, and then even at 0.
+    """
     words = str(summary.words)
     if not summary.completed:
         words = f"{summary.words} of {summary.total}"
-    return {
+    values = {
         "words": words,
         "first_try": str(summary.first_try),
         "answers": str(summary.answers),
@@ -171,6 +174,9 @@ def result_values(summary: SessionSummary) -> dict[str, str]:
         "late": str(summary.late),
         "percent": percent_text(summary.percent),
     }
+    if not summary.timed:
+        del values["late"]
+    return values
 
 
 def history_cells(record: SessionRecord) -> tuple[str, ...]:

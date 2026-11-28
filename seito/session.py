@@ -496,6 +496,7 @@ class SessionSummary:
     completed: bool
     record: SessionRecord | None
     late: int = 0
+    timed: bool = False
 
     @property
     def correct_answers(self) -> int:
@@ -713,6 +714,7 @@ class Session:
             completed=completed,
             record=None,
             late=self._late,
+            timed=self.settings.timer,
         )
         if self._answers:
             in_range = self.mode is Mode.RANGE
