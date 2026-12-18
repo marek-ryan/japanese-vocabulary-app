@@ -2,7 +2,7 @@
 
 Desktop app for learning the 1,000 most common Japanese words. It shows a word in English, you type it in Japanese, and spaced repetition decides when each word comes back. Seito (生徒) means student.
 
-![A session: the start screen, a right answer, a wrong one with the correct form shown large, then the results](images/gtk-light-session.gif)
+![A session: the start screen, a right answer, a wrong one with the typed answer in red, then the results](images/gtk-light-session.gif)
 
 Runs on Linux and Windows. Progress stays on your machine in one SQLite file.
 
@@ -13,14 +13,16 @@ Runs on Linux and Windows. Progress stays on your machine in one SQLite file.
   - **Spaced repetition** (SRS) starts with the words due today, then adds up to 10 new words a day from the groups you tick, most common first. Sessions are 20 words by default, 1 to 100.
   - **Word range** drills any part of the list in random order, for example words 31 to 50, both ends included.
   - **Difficult words** drills the words you get right less than 70% of the time. If too many qualify, it takes the weakest.
-- Type the answer in kana or kanji and press Enter. Hiragana and katakana count the same, as do full-width and half-width characters. The previous word stays on screen with its correct form, in large type if you got it wrong.
+- One window holds the start, study and results pages. The start page puts today's due and new counts and the last sessions beside the study options. While you study, the prompt runs across the top, with the previous word and this session's tally under it. The results page lists every word you missed and shows each word of the session with its reading.
+- Type the answer in kana or kanji and press Enter. Hiragana and katakana count the same, as do full-width and half-width characters. The previous word stays on screen in large type with its reading, your answer and a short verdict. After a wrong answer, what you typed is in red.
 - A word you get wrong is asked again two to seven words later and keeps coming back until you type it right. Only your first try at a word each day counts toward its schedule and its accuracy.
 - Some prompts have more than one right answer: "who" takes 誰 or どなた, and either is accepted. If you typed the one the prompt was not asking for, the asked word comes back until you type it.
 - An optional timer works in all three modes: 15 seconds a word on Easy, 10 on Medium (the default) or 5 on Hard. It starts switched off.
 - When time runs out the answer counts as late, and the word comes back like a wrong one. Late answers never count as right, so words you are too slow on end up among the difficult words.
 - A sound plays for each right, wrong and late answer. Stopping early or closing the window keeps the answers given so far.
-- The **Words** screen lists every word with its status (new, learning, due, difficult or mastered), accuracy, next review and ease (how fast its review gap grows). Search takes kanji, kana, English or a rank. Filters cover status and group.
-- The **Progress** screen shows how many words are studied, mastered, due and difficult, and the overall accuracy. A chart tracks each session's success rate, and the history lists every session with its mistakes and late answers. A word counts as mastered once its review gap is 21 days or more.
+- The **Words** screen lists every word with its status (new, learning, due, difficult or mastered), accuracy, next review and ease (how fast its review gap grows). Search takes kanji, kana, English or a rank. A row of buttons picks studied, due, difficult, mastered, new or all words, and a menu narrows them to one group.
+- The **Progress** screen shows how many words are studied, mastered, due and difficult, the overall accuracy and the number of late answers. A chart under them tracks each session's success rate, and the history below lists every session with its mistakes and late answers. A word counts as mastered once its review gap is 21 days or more.
+- On Linux the colors match the desktop theme when a theme picker writes it as `colors.json` into `$THEME_CURRENT`, by default `~/.local/state/theme/current`. Accents take the theme's colors in full and everything else only a tint of them, and a theme switch shows at once. Under the picker's base theme (genfukei), without that file, and on Windows, Seito keeps its own light and dark colors.
 
 ![Progress in dark mode: the counts, success per session marked by kind of session, and the history](images/gtk-dark-progress.png)
 
