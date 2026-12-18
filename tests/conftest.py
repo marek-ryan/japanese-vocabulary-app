@@ -39,6 +39,8 @@ for _name, _folder in {
 os.environ["XDG_RUNTIME_DIR"] = str(RUN_HOME / "runtime")
 # GSettings would otherwise start dconf, which writes to the runtime folder.
 os.environ["GSETTINGS_BACKEND"] = "memory"
+# A theme folder that never exists, so no test reads the desktop theme.
+os.environ["THEME_CURRENT"] = str(RUN_HOME / "no-theme")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -104,6 +106,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     monkeypatch.setenv("SEITO_DATA_DIR", str(tmp_path / "seito-data"))
     monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    monkeypatch.setenv("THEME_CURRENT", str(tmp_path / "no-theme"))
     # One font cache for the run, shared with the child processes.
     monkeypatch.setenv("MPLCONFIGDIR", str(RUN_HOME / "matplotlib"))
     monkeypatch.setattr("tempfile.tempdir", None)

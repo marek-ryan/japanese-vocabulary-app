@@ -30,7 +30,7 @@ from enum import Enum
 from typing import Any
 
 from seito.srs import Outcome, Progress, practice, relearn, review
-from seito.store import Mode, SessionRecord, Store
+from seito.store import Mode, SessionRecord, Store, StoreError
 from seito.words import CATEGORY_NAMES, Word, WordList, normalize
 
 DEFAULT_LENGTH = 20
@@ -61,6 +61,17 @@ class InvalidRange(SessionError):
 
 class NothingToStudy(SessionError):
     pass
+
+
+class HistoryNotSaved(StoreError):
+    """The last answer ended the session, but the history row failed.
+
+    The answer itself counted; `result` is its AnswerResult.
+    """
+
+    def __init__(self, message: str, result: AnswerResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 # ----------------------------------------------------------------------
@@ -324,6 +335,19 @@ def word_row_matches(
     if group is not None and row.word.category != group:
         return False
     return _shown(row, show, today) and _matches_query(row.word, query)
+
+
+def difficult_rows(rows: Iterable[WordRow]) -> list[WordRow]:
+    """The words a difficult-words session draws from, hardest first.
+
+    A difficult word that is also due counts, though its status reads due.
+    """
+    hard = [
+        (row.progress, row) for row in rows
+        if row.progress is not None and row.progress.is_difficult
+    ]
+    hard.sort(key=lambda pair: _hardest_first(pair[0]))
+    return [row for _, row in hard]
 
 
 def _shown(row: WordRow, show: Show, today: date) -> bool:
@@ -601,7 +625,8 @@ class Session:
         Returns None and changes nothing when the input is blank or the
         session is already over, so a stray Enter is harmless. If progress
         can't be saved, the StoreError leaves the session as it was and the
-        same word is asked again.
+        same word is asked again. If only the history row can't be saved
+        after the last word, HistoryNotSaved carries the answer's result.
         """
         word = self.current
         if word is None or not normalize(text):
@@ -639,10 +664,7 @@ class Session:
             self._mistakes += 1
             self._requeue(word)
 
-        finished = not self._queue
-        if finished:
-            self._finish(completed=True)
-        return AnswerResult(
+        result = AnswerResult(
             word=word,
             answer=text.strip(),
             correct=correct,
@@ -650,8 +672,14 @@ class Session:
             first_attempt=first_attempt,
             graded=graded,
             borrowed=borrowed,
-            finished=finished,
+            finished=not self._queue,
         )
+        if result.finished:
+            try:
+                self._finish(completed=True)
+            except StoreError as error:
+                raise HistoryNotSaved(str(error), result) from error
+        return result
 
     def time_out(self) -> AnswerResult | None:
         """Count the current word late, as its time ran out, and ask it again.
@@ -879,6 +907,11 @@ def _plan_srs(
     return reviews + fresh, len(fresh), len(reviews)
 
 
+def _hardest_first(item: Progress) -> tuple[float, int, int]:
+    """Lowest accuracy first, then the most answered."""
+    return item.accuracy or 0.0, -item.seen, item.word_id
+
+
 def _plan_difficult(
     words: WordList,
     progress: dict[int, Progress],
@@ -887,7 +920,7 @@ def _plan_difficult(
 ) -> list[Word]:
     hard = sorted(
         (item for item in progress.values() if item.is_difficult),
-        key=lambda item: (item.accuracy or 0.0, -item.seen, item.word_id),
+        key=_hardest_first,
     )
     chosen = _unique(_known_words(words, hard))[:settings.length]
     if not chosen:

@@ -724,11 +724,16 @@ def test_chart_follows_the_theme():
     render(dark)
 
 
-def chart_title(figure: Figure) -> Text:
-    return next(
-        text for text in figure.findobj(Text)
-        if text.get_text() == "Success per session"
-    )
+def test_chart_leaves_its_title_to_the_card():
+    figure = build_progress_figure([record(1, 10, 1)])
+    render(figure)
+    axes = figure.axes[0]
+    assert [axes.get_title(loc) for loc in ("left", "center", "right")] == [
+        "", "", "",
+    ]
+    assert "Success per session" not in {
+        text.get_text() for text in figure.findobj(Text)
+    }
 
 
 def test_chart_uses_the_interface_font_when_matplotlib_has_it(caplog):
@@ -737,8 +742,8 @@ def test_chart_uses_the_interface_font_when_matplotlib_has_it(caplog):
     render(figure)
     axes = figure.axes[0]
     texts = [
-        chart_title(figure), *axes.get_xticklabels(),
-        *axes.get_yticklabels(), *figure.legends[0].get_texts(),
+        *axes.get_xticklabels(), *axes.get_yticklabels(),
+        *figure.legends[0].get_texts(),
     ]
     assert {text.get_fontfamily()[0] for text in texts} == {"DejaVu Serif"}
 
@@ -746,7 +751,8 @@ def test_chart_uses_the_interface_font_when_matplotlib_has_it(caplog):
     with caplog.at_level("WARNING", logger="matplotlib"):
         plain = build_progress_figure(records, font="No Such Font Family")
         render(plain)
-    assert chart_title(plain).get_fontfamily() != ["No Such Font Family"]
+    label = plain.axes[0].get_yticklabels()[0]
+    assert label.get_fontfamily() != ["No Such Font Family"]
     assert not caplog.records
 
 

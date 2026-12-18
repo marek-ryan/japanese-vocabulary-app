@@ -2,10 +2,10 @@
 
 Each scenario launches the real app (`main.py --ui gtk` or `--ui qt`) on a
 private Xvfb display and drives it the way a person would, through XTest:
-clicks on the center of every button and on the text of every check box
-and radio label, the timer's switch and drop-down, typing, Enter, Escape,
-the mouse wheel and closing the window. A screenshot is saved after every
-action.
+clicks on the center of every button and toggle, on the text of every
+check box and on the rows around them, the timer's switch, drop-downs and
+table headers, typing, Enter, Escape, the mouse wheel and closing the
+window. A screenshot is saved after every action.
 
 Widgets are found by a small read-only probe that a generated
 sitecustomize loads into the app process. It reports where everything is
@@ -18,8 +18,12 @@ inside the output folder, so the learner's own progress is never touched.
 
     python scripts/check_buttons.py
     python scripts/check_buttons.py --ui gtk --size 1366x768 --out /tmp/run
+    python scripts/check_buttons.py --size 2400x1400 --window 2176x1224
 
-Needs Xvfb, xvfb-run, dbus-daemon, python-xlib and Pillow, and for both
+--size is the screen. --window resizes the app's window once it opens, the
+way a tiling window manager does, so the checks run on a large window.
+
+Needs Xvfb, xvfb-run, dbus-daemon, libXtst and Pillow, and for both
 versions GTK 4 and PySide6 in the Python that runs it. The exit code is 0
 when every check passed.
 """
@@ -28,6 +32,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -154,6 +160,14 @@ def _intersect(a: Rect, b: Rect) -> Rect | None:
     return [left, top, right - left, bottom - top]
 
 
+def _is_chart(widget: Any) -> bool:
+    """A matplotlib canvas, or the app's own subclass of one."""
+    return any(
+        base.__name__.startswith("FigureCanvas")
+        for base in type(widget).__mro__
+    )
+
+
 def _gtk_children(widget: Any) -> Iterator[Any]:
     child = widget.get_first_child()
     while child is not None:
@@ -165,7 +179,7 @@ def _gtk_snapshot() -> dict[str, Any]:
     import gi
 
     gi.require_version("GdkX11", "4.0")
-    from gi.repository import Adw, GdkX11, Gtk
+    from gi.repository import Adw, GdkX11, Graphene, Gtk
 
     windows: list[dict[str, Any]] = []
     widgets: list[dict[str, Any]] = []
@@ -180,18 +194,35 @@ def _gtk_snapshot() -> dict[str, Any]:
         windows.append({
             "xid": xid, "title": window.get_title() or "",
             "kind": "window",
+            # The X window's size, with the margin GTK keeps around it.
+            "size": [surface.get_width(), surface.get_height()],
         })
 
         def bounds(
-            widget: Any, window: Any = window, dx: float = dx, dy: float = dy,
+            widget: Any, area: Rect | None = None, window: Any = window,
+            dx: float = dx, dy: float = dy,
         ) -> Rect | None:
-            ok, rect = widget.compute_bounds(window)
-            if not ok:
-                return None
-            return [
-                rect.get_x() + dx, rect.get_y() + dy,
-                rect.get_width(), rect.get_height(),
-            ]
+            """Where `widget`, or `area` in its own coordinates, is drawn
+            in the window."""
+            if area is None:
+                ok, rect = widget.compute_bounds(window)
+                if not ok:
+                    return None
+                return [
+                    rect.get_x() + dx, rect.get_y() + dy,
+                    rect.get_width(), rect.get_height(),
+                ]
+            x, y, width, height = area
+            corners = []
+            for corner in ((x, y), (x + width, y + height)):
+                ok, point = widget.compute_point(
+                    window, Graphene.Point().init(*corner),
+                )
+                if not ok:
+                    return None
+                corners.append((point.x + dx, point.y + dy))
+            (left, top), (right, bottom) = corners
+            return [left, top, right - left, bottom - top]
 
         focus = window.get_focus()
         start = {
@@ -227,7 +258,9 @@ def _gtk_snapshot() -> dict[str, Any]:
                 widgets.append(info)
             for child in reversed(list(_gtk_children(widget))):
                 child_context = context
-                if isinstance(widget, Gtk.Stack):
+                # The outermost named stack holds the pages; the stacks
+                # inside a page only swap a part of it.
+                if isinstance(widget, Gtk.Stack) and context["page"] is None:
                     page = widget.get_page(child).get_name()
                     if page:
                         child_context = dict(context, page=page)
@@ -236,7 +269,7 @@ def _gtk_snapshot() -> dict[str, Any]:
 
 
 def _gtk_describe(
-    widget: Any, Adw: Any, Gtk: Any, bounds: Callable[[Any], Rect | None],
+    widget: Any, Adw: Any, Gtk: Any, bounds: Callable[..., Rect | None],
 ) -> dict[str, Any] | None:
     """Kind, text and state of the widgets a check needs, else None."""
     if isinstance(widget, Adw.AlertDialog):
@@ -258,15 +291,13 @@ def _gtk_describe(
             (child for child in children if isinstance(child, Gtk.Label)),
             None,
         )
-        origin = bounds(label) if label is not None else None
-        if label is not None and origin is not None:
+        if label is not None:
             _ink, logical = label.get_layout().get_pixel_extents()
             offset_x, offset_y = label.get_layout_offsets()
-            info["text_rect"] = [
-                origin[0] + offset_x + logical.x,
-                origin[1] + offset_y + logical.y,
+            info["text_rect"] = bounds(label, [
+                offset_x + logical.x, offset_y + logical.y,
                 logical.width, logical.height,
-            ]
+            ])
         return info
     if isinstance(widget, Gtk.Switch):
         return {"kind": "switch", "text": "", "checked": widget.get_active()}
@@ -275,8 +306,15 @@ def _gtk_describe(
         return {"kind": "choice", "text": item.get_string() if item else ""}
     if isinstance(widget, Gtk.ProgressBar):
         return {"kind": "bar", "text": "", "value": widget.get_fraction()}
+    if isinstance(widget, Gtk.ToggleButton):
+        return {
+            "kind": "toggle", "text": widget.get_label() or "",
+            "checked": widget.get_active(),
+        }
     if isinstance(widget, Gtk.Button):
         return {"kind": "button", "text": widget.get_label() or ""}
+    if isinstance(widget, Gtk.SearchEntry):
+        return {"kind": "entry", "text": widget.get_text()}
     if isinstance(widget, Gtk.SpinButton):
         info = {
             "kind": "spin", "text": widget.get_text(),
@@ -302,11 +340,73 @@ def _gtk_describe(
             "body": widget.get_description() or "",
         }
     if isinstance(widget, Gtk.ColumnView):
-        rows = widget.get_model().get_n_items()
-        return {"kind": "table", "text": "", "rows": rows}
-    if type(widget).__name__.startswith("FigureCanvas"):
+        return _gtk_table(widget, Gtk, bounds)
+    if isinstance(widget, Gtk.Box) and "seito-word-pill" in (
+        widget.get_css_classes()
+    ):
+        # The word, without the reading above it.
+        words = [
+            label.get_text()
+            for column in _gtk_children(widget)
+            for label in _gtk_children(column)
+            if isinstance(label, Gtk.Label)
+            and "seito-jp-cell" in label.get_css_classes()
+        ]
+        return {"kind": "pill", "text": " ".join(words)}
+    if _is_chart(widget):
         return {"kind": "chart", "text": ""}
     return None
+
+
+def _gtk_table(
+    table: Any, Gtk: Any, bounds: Callable[..., Rect | None],
+) -> dict[str, Any]:
+    """Rows, column titles and where they are, the sort and the row at the
+    top of the view."""
+    columns = [column.get_title() for column in table.get_columns()]
+    headers: list[tuple[str, Rect | None]] = []
+    first: list[str] = []
+    for part in _gtk_children(table):
+        if part.get_css_name() == "header":
+            headers = [
+                (title, bounds(cell))
+                for title, cell in zip(columns, _gtk_children(part))
+            ]
+        elif part.get_css_name() == "listview":
+            # The row at the top of the view, with one cell per column. The
+            # list keeps rows just out of view and reuses them in any order,
+            # so its first child need not be the top row.
+            view = bounds(part)
+            placed = [
+                (rect[1], row) for row in _gtk_children(part)
+                if view and row.get_mapped()
+                and (rect := bounds(row)) is not None
+                and rect[1] + rect[3] / 2 >= view[1]
+            ]
+            row = min(placed, key=lambda item: item[0])[1] if placed else None
+            for cell in _gtk_children(row) if row is not None else ():
+                stack = [cell]
+                texts = []
+                while stack:
+                    widget = stack.pop()
+                    if isinstance(widget, Gtk.Label) and widget.get_text():
+                        texts.append(widget.get_text())
+                    stack.extend(reversed(list(_gtk_children(widget))))
+                first.append(" ".join(texts))
+    sorter = table.get_sorter()
+    primary = sorter.get_primary_sort_column() if sorter else None
+    sort = None
+    if primary is not None:
+        ascending = sorter.get_primary_sort_order() == Gtk.SortType.ASCENDING
+        sort = [primary.get_title(), ascending]
+    return {
+        "kind": "table", "text": "",
+        "rows": table.get_model().get_n_items(),
+        "columns": columns, "first": first, "sort": sort,
+        "headers": [
+            {"text": title, "rect": rect} for title, rect in headers if rect
+        ],
+    }
 
 
 def _qt_snapshot() -> dict[str, Any]:
@@ -322,6 +422,7 @@ def _qt_snapshot() -> dict[str, Any]:
         {
             "xid": int(top.winId()), "title": top.windowTitle(),
             "kind": "dialog" if isinstance(top, QDialog) else "window",
+            "size": [top.width(), top.height()],
         }
         for top in QApplication.topLevelWidgets() if top.isVisible()
     ]
@@ -346,7 +447,11 @@ def _qt_snapshot() -> dict[str, Any]:
         ancestor = widget.parentWidget()
         child = widget
         while ancestor is not None:
-            if isinstance(ancestor, QStackedWidget) and page is None:
+            # Stacks inside a page only swap a part of it.
+            if (
+                isinstance(ancestor, QStackedWidget) and page is None
+                and type(child).__name__.endswith("Page")
+            ):
                 page = _page_name(child)
             if isinstance(ancestor, QAbstractScrollArea) and scroll is None:
                 viewport = ancestor.viewport()
@@ -357,6 +462,8 @@ def _qt_snapshot() -> dict[str, Any]:
         for key in ("text_rect", "up", "down"):
             if key in info:
                 info[key] = in_window(info[key])
+        for header in info.get("headers", []):
+            header["rect"] = in_window(header["rect"])
         region = widget.visibleRegion().boundingRect()
         info.update(
             xid=int(top.winId()),
@@ -390,10 +497,12 @@ def _plain(text: str) -> str:
 
 def _qt_describe(widget: Any) -> dict[str, Any] | None:
     from PySide6.QtWidgets import (
+        QAbstractButton,
         QAbstractSpinBox,
         QCheckBox,
         QComboBox,
         QDialog,
+        QFrame,
         QLabel,
         QLineEdit,
         QMessageBox,
@@ -405,7 +514,8 @@ def _qt_describe(widget: Any) -> dict[str, Any] | None:
         QStyle,
         QStyleOptionButton,
         QStyleOptionSpinBox,
-        QTableWidget,
+        QTableView,
+        QToolButton,
     )
 
     if isinstance(widget, QMessageBox):
@@ -435,8 +545,16 @@ def _qt_describe(widget: Any) -> dict[str, Any] | None:
                 min(width, contents.width()), contents.height(),
             ],
         }
-    if isinstance(widget, QPushButton):
+    if isinstance(widget, QPushButton) and widget.isCheckable():
+        return {
+            "kind": "toggle", "text": _plain(widget.text()),
+            "checked": widget.isChecked(),
+        }
+    if isinstance(widget, (QPushButton, QToolButton)):
         return {"kind": "button", "text": _plain(widget.text())}
+    if isinstance(widget, QAbstractButton) and widget.isCheckable():
+        # Seito's own switch, drawn as Gtk.Switch is.
+        return {"kind": "switch", "text": "", "checked": widget.isChecked()}
     if isinstance(widget, QComboBox):
         return {"kind": "choice", "text": widget.currentText()}
     if isinstance(widget, QProgressBar):
@@ -469,11 +587,59 @@ def _qt_describe(widget: Any) -> dict[str, Any] | None:
         current = widget.currentWidget()
         name = _page_name(current) if current is not None else ""
         return {"kind": "stack", "text": name}
-    if isinstance(widget, QTableWidget):
-        return {"kind": "table", "text": "", "rows": widget.rowCount()}
-    if type(widget).__name__.startswith("FigureCanvas"):
+    if isinstance(widget, QTableView):
+        return _qt_table(widget)
+    if isinstance(widget, QFrame) and widget.property("role") == "pill":
+        words = [
+            label.text() for label in widget.findChildren(QLabel)
+            if label.property("role") == "jp-cell"
+        ]
+        return {"kind": "pill", "text": " ".join(words)}
+    if _is_chart(widget):
         return {"kind": "chart", "text": ""}
     return None
+
+
+def _qt_table(table: Any) -> dict[str, Any]:
+    """Rows, column titles and where they are, the sort and the row at the
+    top of the view.
+
+    Rectangles are in the table's own coordinates.
+    """
+    from PySide6.QtCore import QPoint, Qt
+
+    model, header = table.model(), table.horizontalHeader()
+    columns = [
+        str(model.headerData(column, Qt.Orientation.Horizontal))
+        for column in range(model.columnCount())
+    ]
+    headers = []
+    for column, title in enumerate(columns):
+        x = header.sectionViewportPosition(column)
+        origin = header.mapTo(table, QPoint(x, 0))
+        headers.append({
+            "text": title,
+            "rect": [
+                origin.x(), origin.y(), header.sectionSize(column),
+                header.height(),
+            ],
+        })
+    sort = None
+    if table.isSortingEnabled():
+        sort = [
+            columns[header.sortIndicatorSection()],
+            header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder,
+        ]
+    rows = model.rowCount()
+    top = table.rowAt(0)
+    first = [
+        str(model.index(top, column).data() or "")
+        for column in range(len(columns))
+    ] if top >= 0 else []
+    return {
+        "kind": "table", "text": "", "rows": rows, "columns": columns,
+        "headers": headers, "sort": sort, "first": first,
+    }
 
 
 # ----------------------------------------------------------------------
@@ -539,6 +705,12 @@ class Widget:
     css: list[str]
     role: str | None
     name: str | None
+    # A table's column titles, their header cells, its sort as (column,
+    # ascending) and the cells of the row at the top of the view.
+    columns: list[str]
+    headers: dict[str, Box]
+    sort: tuple[str, bool] | None
+    first: list[str]
 
     @classmethod
     def from_probe(
@@ -548,6 +720,7 @@ class Widget:
             key: Box.place(data.get(key), origin)
             for key in ("visible", "text_rect", "up", "down", "scroll")
         }
+        sort = data.get("sort")
         return cls(
             rect=Box.place(data["rect"], origin) or Box(0, 0, 0, 0),
             kind=data["kind"], text=data.get("text") or "", xid=data["xid"],
@@ -557,12 +730,25 @@ class Widget:
             sensitive=data.get("sensitive", True),
             focus=data.get("focus", False), css=data.get("css", []),
             role=data.get("role"), name=data.get("name"),
+            columns=data.get("columns", []),
+            headers={
+                header["text"]: Box.place(header["rect"], origin)
+                for header in data.get("headers", [])
+            },
+            sort=tuple(sort) if sort else None,
+            first=data.get("first", []),
             **boxes,
         )
 
     def describe(self) -> str:
         text = f" {self.text!r}" if self.text else ""
         return f"{self.kind}{text} at {self.rect}"
+
+    def cell(self, column: str) -> str | None:
+        """A table's cell in `column` of the row at the top of the view."""
+        if column not in self.columns or not self.first:
+            return None
+        return self.first[self.columns.index(column)]
 
 
 class Snapshot:
@@ -613,6 +799,34 @@ class Snapshot:
         )
         return candidates[0].text if candidates else None
 
+    def before(self, caption: str, **fields: Any) -> str | None:
+        """Text of the label to the left of `caption`, on the same line."""
+        label = self.find("label", caption, **fields)
+        if label is None:
+            return None
+        middle = label.rect.y + label.rect.height / 2
+        candidates = sorted(
+            (
+                other for other in self.all("label", **fields)
+                if other.rect.x < label.rect.x
+                and abs(other.rect.y + other.rect.height / 2 - middle) < 14
+            ),
+            key=lambda other: -other.rect.x,
+        )
+        return candidates[0].text if candidates else None
+
+    def line_of(self, widget: Widget, **fields: Any) -> list[Widget]:
+        """Labels on the same line as `widget`, left to right."""
+        middle = widget.rect.y + widget.rect.height / 2
+        return sorted(
+            (
+                label for label in self.all("label", **fields)
+                if abs(label.rect.y + label.rect.height / 2 - middle) < 10
+                and label.rect.x > widget.rect.x
+            ),
+            key=lambda label: label.rect.x,
+        )
+
 
 # ----------------------------------------------------------------------
 # What differs between the two toolkits
@@ -631,10 +845,14 @@ class UiMap:
         return stack.text if stack else None
 
     def start_progress(self, snap: Snapshot) -> Widget | None:
-        raise NotImplementedError
+        # Both toolkits keep Words and Progress above the pages.
+        return snap.find("button", "Progress", page=None, dialog=None)
 
     def results_progress(self, snap: Snapshot) -> Widget | None:
-        return snap.find("button", "Progress", page="results")
+        return self.start_progress(snap)
+
+    def words_button(self, snap: Snapshot) -> Widget | None:
+        return snap.find("button", WORDS, page=None, dialog=None)
 
     def prompt(self, snap: Snapshot) -> Widget | None:
         raise NotImplementedError
@@ -665,40 +883,100 @@ class UiMap:
         return counts[1] if counts else None
 
     def verdict(self, snap: Snapshot) -> str | None:
+        """The chip over the previous word."""
         label = snap.find(
             "label", page="study",
-            where=lambda label: label.text in ("Correct", "Wrong", TOO_SLOW),
+            where=lambda label: label.text in VERDICTS.values(),
         )
         return label.text if label else None
 
+    def previous(self, snap: Snapshot) -> str | None:
+        """The prompt of the word answered last."""
+        raise NotImplementedError
+
+    def tally(self, snap: Snapshot) -> dict[str, int | None]:
+        """This session's right, missed and late counts, each left of its
+        caption."""
+        counts: dict[str, int | None] = {}
+        for caption in TALLY:
+            text = snap.before(caption, page="study")
+            counts[caption] = int(text) if text and text.isdigit() else None
+        return counts
+
     def categories(self, snap: Snapshot) -> list[Widget]:
+        return snap.all("check", page="start")
+
+    def mode_toggles(self, snap: Snapshot) -> list[Widget]:
         return snap.all(
-            "check", page="start", where=lambda box: box.text != TIMER,
+            "toggle", page="start",
+            where=lambda toggle: toggle.text in self.modes.values(),
         )
 
-    def timer_toggle(self, snap: Snapshot) -> Widget | None:
+    def length_step(self, snap: Snapshot, part: str) -> Box | None:
+        """The session length's "up" or "down" button."""
         raise NotImplementedError
+
+    def timer_toggle(self, snap: Snapshot) -> Widget | None:
+        return snap.find("switch", page="start")
 
     def timer_choice(self, snap: Snapshot) -> Widget | None:
         return snap.find("choice", page="start", name=TIME_PER_WORD)
 
     def timer_bar(self, snap: Snapshot) -> Widget | None:
-        """The bar under the prompt. The one above it counts the words."""
-        prompt = self.prompt(snap)
-        if prompt is None:
-            return None
-        return snap.find(
-            "bar", page="study", where=lambda bar: bar.rect.y > prompt.rect.y,
+        raise NotImplementedError
+
+    def eyebrows(self, snap: Snapshot, **fields: Any) -> list[Widget]:
+        """The small headings over blocks, as typed: GTK capitalizes them
+        only on screen."""
+        raise NotImplementedError
+
+    def scope_heading(self, snap: Snapshot) -> Widget | None:
+        """The heading of the scope card that Word range and Difficult
+        words show in place of the groups."""
+        starts = tuple(title.casefold() for title in SCOPE_TITLES)
+        return next(
+            (
+                label for label in self.eyebrows(snap, page="start")
+                if label.text.casefold().startswith(starts)
+            ),
+            None,
         )
 
+    def scope_title(self, snap: Snapshot) -> str | None:
+        return state(self.scope_heading(snap), "text")
+
     def results_title(self, snap: Snapshot) -> str | None:
-        raise NotImplementedError
+        label = snap.find(
+            "label", page="results",
+            where=lambda label: label.text in RESULT_TITLES,
+        )
+        return label.text if label else None
+
+    def pills(self, snap: Snapshot) -> list[Widget]:
+        """The word pills under the missed list, one per word asked."""
+        return snap.all("pill", page="results")
 
     def progress_dialog(self, snap: Snapshot) -> Widget | None:
         return snap.find("dialog", "Progress")
 
     def progress_rows(self, snap: Snapshot) -> int | None:
         """Sessions in the Progress table, 0 for the empty state."""
+        raise NotImplementedError
+
+    def words_dialog(self, snap: Snapshot) -> Widget | None:
+        return snap.find("dialog", WORDS)
+
+    def words_table(self, snap: Snapshot) -> Widget | None:
+        return snap.find("table", dialog=WORDS)
+
+    def words_search(self, snap: Snapshot) -> Widget | None:
+        return snap.find("entry", dialog=WORDS)
+
+    def words_group(self, snap: Snapshot) -> Widget | None:
+        return snap.find("choice", dialog=WORDS)
+
+    def words_empty(self, snap: Snapshot) -> str | None:
+        """The title the Words window shows when no row matches."""
         raise NotImplementedError
 
     def dialog_close(self, snap: Snapshot, title: str) -> Widget | None:
@@ -721,64 +999,98 @@ class UiMap:
             self.entry(snap, "From") is not None,
             bool(self.categories(snap)),
             self.timer_toggle(snap) is not None,
+            self.scope_title(snap) is not None,
         )
         return shown == MODE_CONTROLS[mode], ", ".join(
             f"{name} {'shown' if on else 'hidden'}"
             for name, on in zip(
-                ("length", "range", "categories", "timer"), shown,
+                ("length", "range", "groups", "timer", "scope card"), shown,
                 strict=True,
             )
         )
 
 
-# Length, range, category and timer controls each mode needs.
+# Length, range, group, timer and scope card controls each mode needs.
 MODE_CONTROLS = {
-    "srs": (True, False, True, True),
-    "range": (False, True, False, True),
-    "difficult": (True, False, False, True),
+    "srs": (True, False, True, True, False),
+    "range": (False, True, False, True, True),
+    "difficult": (True, False, False, True, True),
 }
-# The mode names on the start page, the same in both toolkits.
+# The mode toggles on the start page, the same in both toolkits.
 MODES = {
-    "srs": "Spaced repetition (SRS)", "range": "Word range",
+    "srs": "Spaced repetition", "range": "Word range",
     "difficult": "Difficult words",
 }
-# The timer's controls, its default and quickest times, and its verdict.
+# The scope card's heading starts with one of these.
+SCOPE_TITLES = ("Ranks", "Word range", "Difficult words")
+# The status chips of the range scope card, as in the Words window.
+STATUSES = ("New", "Learning", "Due", "Difficult", "Mastered")
+# The timer's controls, its default and quickest times.
 TIMER = "Timer"
 TIME_PER_WORD = "Time per word"
 TIMER_DEFAULT = "Medium, 10 s"
 TIMER_HARD = "Hard, 5 s"
 HARD_SECONDS = 5
-TOO_SLOW = "Too slow"
+# The chip over the previous word, for each answer state.
+VERDICTS = {
+    "correct": "Right", "again": "Comes back", "wrong": "Wrong",
+    "late": "Too slow",
+}
+TALLY = ("right", "missed", "late")
+RESULT_TITLES = ("Session complete", "Session stopped")
+NOTHING_MISSED = "Nothing missed."
+PROGRESS_TILES = (
+    "Studied", "Mastered", "Due today", "Difficult", "Accuracy", "Late",
+)
+HISTORY_COLUMNS = ("Finished", "Mode", "Words", "Mistakes", "Late", "Success")
+WORDS = "Words"
+# The Words window's Show strip, first the one it opens on.
+SHOW = ("Studied", "Due", "Difficult", "Mastered", "New", "All")
+NO_MATCH = "No matching words"
+NO_DIFFICULT = "No difficult words yet."
+MINUS_SIGN = "\u2212"
 
 
 class GtkUi(UiMap):
     name = "gtk"
     modes: ClassVar[dict[str, str]] = MODES
 
-    def start_progress(self, snap: Snapshot) -> Widget | None:
-        # The header bar sits outside the pages.
-        return snap.find("button", "Progress", page=None, dialog=None)
-
-    def results_progress(self, snap: Snapshot) -> Widget | None:
-        return self.start_progress(snap)
-
     def prompt(self, snap: Snapshot) -> Widget | None:
         return snap.find(
-            "label", page="study", where=lambda label: "title-1" in label.css,
+            "label", page="study",
+            where=lambda label: "seito-prompt" in label.css,
         )
 
-    def results_title(self, snap: Snapshot) -> str | None:
-        status = snap.find("status", page="results")
-        return status.text if status else None
+    def previous(self, snap: Snapshot) -> str | None:
+        label = snap.find(
+            "label", page="study",
+            where=lambda label: "seito-previous" in label.css,
+        )
+        return label.text if label else None
 
-    def timer_toggle(self, snap: Snapshot) -> Widget | None:
-        return snap.find("switch", page="start")
+    def length_step(self, snap: Snapshot, part: str) -> Box | None:
+        return state(snap.find("spin", page="start"), part)
+
+    def timer_bar(self, snap: Snapshot) -> Widget | None:
+        return snap.find(
+            "bar", page="study", where=lambda bar: "seito-timer" in bar.css,
+        )
+
+    def eyebrows(self, snap: Snapshot, **fields: Any) -> list[Widget]:
+        return snap.all(
+            "label", where=lambda label: "seito-eyebrow" in label.css,
+            **fields,
+        )
 
     def progress_rows(self, snap: Snapshot) -> int | None:
         if snap.find("status", "No sessions yet", dialog="Progress"):
             return 0
         table = snap.find("table", dialog="Progress")
         return table.rows if table else None
+
+    def words_empty(self, snap: Snapshot) -> str | None:
+        status = snap.find("status", dialog=WORDS)
+        return status.text if status else None
 
     def dialog_close(self, snap: Snapshot, title: str) -> Widget | None:
         return snap.find(
@@ -796,18 +1108,22 @@ class QtUi(UiMap):
     name = "qt"
     modes: ClassVar[dict[str, str]] = MODES
 
-    def start_progress(self, snap: Snapshot) -> Widget | None:
-        return snap.find("button", "Progress", page="start")
-
     def prompt(self, snap: Snapshot) -> Widget | None:
         return snap.find("label", page="study", role="prompt")
 
-    def results_title(self, snap: Snapshot) -> str | None:
-        label = snap.find("label", page="results", role="title")
+    def previous(self, snap: Snapshot) -> str | None:
+        label = snap.find("label", page="study", role="previous")
         return label.text if label else None
 
-    def timer_toggle(self, snap: Snapshot) -> Widget | None:
-        return snap.find("check", TIMER, page="start")
+    def length_step(self, snap: Snapshot, part: str) -> Box | None:
+        text = "+" if part == "up" else MINUS_SIGN
+        return state(snap.find("button", text, page="start"), "rect")
+
+    def timer_bar(self, snap: Snapshot) -> Widget | None:
+        return snap.find("bar", page="study", name=TIMER)
+
+    def eyebrows(self, snap: Snapshot, **fields: Any) -> list[Widget]:
+        return snap.all("label", role="eyebrow", **fields)
 
     def progress_rows(self, snap: Snapshot) -> int | None:
         empty = snap.find(
@@ -819,6 +1135,10 @@ class QtUi(UiMap):
         table = snap.find("table", dialog="Progress")
         return table.rows if table else None
 
+    def words_empty(self, snap: Snapshot) -> str | None:
+        label = snap.find("label", dialog=WORDS, role="title")
+        return label.text if label else None
+
     def dialog_close(self, snap: Snapshot, title: str) -> Widget | None:
         return snap.find("button", "Close", dialog=title)
 
@@ -828,52 +1148,245 @@ class QtUi(UiMap):
 # ----------------------------------------------------------------------
 
 
+class XError(OSError):
+    """An X request failed, such as one about a window that just closed."""
+
+
+Window = ctypes.c_ulong
+KeySym = ctypes.c_ulong
+# From X.h.
+IS_VIEWABLE = 2
+Z_PIXMAP = 2
+ALL_PLANES = ctypes.c_ulong(-1).value
+CLIENT_MESSAGE = 33
+REVERT_TO_POINTER_ROOT = 1
+CURRENT_TIME = 0
+
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", Window),
+        ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p),
+    ]
+
+
+class XImage(ctypes.Structure):
+    # Only the leading fields; the image is read, never built.
+    _fields_ = [
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int), ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p), ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int), ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int), ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int), ("bits_per_pixel", ctypes.c_int),
+    ]
+
+
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+        ("window", Window), ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [
+        ("client", XClientMessageEvent), ("pad", ctypes.c_long * 24),
+    ]
+
+
+ErrorHandler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _load_x_libraries() -> tuple[Any, Any]:
+    """libX11 and libXtst, with the argument types of what is called."""
+    x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    xtst = ctypes.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+    pointer, uint, ulong = ctypes.c_void_p, ctypes.c_uint, ctypes.c_ulong
+    out = ctypes.POINTER
+    signatures: dict[str, tuple[Any, list[Any]]] = {
+        "XOpenDisplay": (pointer, [ctypes.c_char_p]),
+        "XSetErrorHandler": (pointer, [ErrorHandler]),
+        "XDefaultScreen": (ctypes.c_int, [pointer]),
+        "XRootWindow": (Window, [pointer, ctypes.c_int]),
+        "XDisplayWidth": (ctypes.c_int, [pointer, ctypes.c_int]),
+        "XDisplayHeight": (ctypes.c_int, [pointer, ctypes.c_int]),
+        "XDisplayKeycodes": (
+            ctypes.c_int, [pointer, out(ctypes.c_int), out(ctypes.c_int)],
+        ),
+        "XGetKeyboardMapping": (
+            out(KeySym),
+            [pointer, ctypes.c_ubyte, ctypes.c_int, out(ctypes.c_int)],
+        ),
+        "XChangeKeyboardMapping": (
+            ctypes.c_int,
+            [pointer, ctypes.c_int, ctypes.c_int, out(KeySym), ctypes.c_int],
+        ),
+        "XStringToKeysym": (KeySym, [ctypes.c_char_p]),
+        "XKeysymToKeycode": (ctypes.c_ubyte, [pointer, KeySym]),
+        "XQueryTree": (
+            ctypes.c_int,
+            [pointer, Window, out(Window), out(Window), out(out(Window)),
+             out(uint)],
+        ),
+        "XGetWindowAttributes": (
+            ctypes.c_int, [pointer, Window, out(XWindowAttributes)],
+        ),
+        "XTranslateCoordinates": (
+            ctypes.c_int,
+            [pointer, Window, Window, ctypes.c_int, ctypes.c_int,
+             out(ctypes.c_int), out(ctypes.c_int), out(Window)],
+        ),
+        "XGetGeometry": (
+            ctypes.c_int,
+            [pointer, Window, out(Window), out(ctypes.c_int),
+             out(ctypes.c_int), out(uint), out(uint), out(uint), out(uint)],
+        ),
+        "XGetImage": (
+            out(XImage),
+            [pointer, Window, ctypes.c_int, ctypes.c_int, uint, uint, ulong,
+             ctypes.c_int],
+        ),
+        "XDestroyImage": (ctypes.c_int, [out(XImage)]),
+        "XSetInputFocus": (
+            ctypes.c_int, [pointer, Window, ctypes.c_int, ulong],
+        ),
+        "XInternAtom": (ulong, [pointer, ctypes.c_char_p, ctypes.c_int]),
+        "XSendEvent": (
+            ctypes.c_int, [pointer, Window, ctypes.c_int, ctypes.c_long,
+                           out(XEvent)],
+        ),
+        "XSync": (ctypes.c_int, [pointer, ctypes.c_int]),
+        "XResizeWindow": (ctypes.c_int, [pointer, Window, uint, uint]),
+        "XFree": (ctypes.c_int, [pointer]),
+        "XTestFakeMotionEvent": (
+            ctypes.c_int,
+            [pointer, ctypes.c_int, ctypes.c_int, ctypes.c_int, ulong],
+        ),
+        "XTestFakeButtonEvent": (
+            ctypes.c_int, [pointer, uint, ctypes.c_int, ulong],
+        ),
+        "XTestFakeKeyEvent": (
+            ctypes.c_int, [pointer, uint, ctypes.c_int, ulong],
+        ),
+    }
+    for name, (result, arguments) in signatures.items():
+        function = getattr(xtst if name.startswith("XTest") else x11, name)
+        function.restype, function.argtypes = result, arguments
+    return x11, xtst
+
+
 def _difference(first: tuple[int, ...], second: tuple[int, ...]) -> int:
     return sum(abs(a - b) for a, b in zip(first, second, strict=True))
 
 
 class XServer:
-    """Real input through XTest, plus screenshots, on the current DISPLAY."""
+    """Real input through XTest, plus screenshots, on the current DISPLAY.
+
+    Talks to libX11 and libXtst directly, the libraries both toolkits load
+    anyway, so the checker needs no X bindings of its own.
+    """
+
+    XError = XError
 
     def __init__(self) -> None:
-        from Xlib import XK, X, display
-        from Xlib.error import XError
-        from Xlib.ext import xtest
-
-        self.X, self.XK, self.xtest, self.XError = X, XK, xtest, XError
-        self.display = display.Display()
-        screen = self.display.screen()
-        self.root = screen.root
-        self.size = screen.width_in_pixels, screen.height_in_pixels
-        info = self.display.display.info
-        first, last = info.min_keycode, info.max_keycode
-        mapping = self.display.get_keyboard_mapping(first, last - first + 1)
+        self.x11, self.xtst = _load_x_libraries()
+        # Xlib's own handler ends the process on any error.
+        self._errors = 0
+        self._handler = ErrorHandler(self._on_error)
+        self.x11.XSetErrorHandler(self._handler)
+        self.display = self.x11.XOpenDisplay(None)
+        if not self.display:
+            raise RuntimeError("can't open the X display")
+        screen = self.x11.XDefaultScreen(self.display)
+        self.root = self.x11.XRootWindow(self.display, screen)
+        self.size = (
+            self.x11.XDisplayWidth(self.display, screen),
+            self.x11.XDisplayHeight(self.display, screen),
+        )
+        first, last, per_code = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        self.x11.XDisplayKeycodes(
+            self.display, ctypes.byref(first), ctypes.byref(last),
+        )
+        count = last.value - first.value + 1
+        syms = self.x11.XGetKeyboardMapping(
+            self.display, first.value, count, ctypes.byref(per_code),
+        )
+        width = per_code.value
         self.spare_keycodes = [
-            first + index for index, syms in enumerate(mapping)
-            if not any(syms)
+            first.value + index for index in range(count)
+            if not any(syms[index * width + slot] for slot in range(width))
         ]
+        self.x11.XFree(syms)
         self._last_click = (0.0, -100, -100)
 
-    def mapped_windows(self) -> list[Any]:
-        return [
-            window for window in self.root.query_tree().children
-            if window.get_attributes().map_state == self.X.IsViewable
-        ]
+    def _on_error(self, _display: int, _event: int) -> int:
+        self._errors += 1
+        return 0
 
-    def _window(self, xid: int) -> Any:
-        return self.display.create_resource_object("window", xid)
+    @contextlib.contextmanager
+    def _checked(self) -> Iterator[None]:
+        """Raise XError if a request inside the block failed."""
+        before = self._errors
+        yield
+        self.x11.XSync(self.display, 0)
+        if self._errors != before:
+            raise XError("X request failed")
+
+    def mapped_windows(self) -> list[int]:
+        root, parent = Window(), Window()
+        children = ctypes.POINTER(Window)()
+        count = ctypes.c_uint()
+        self.x11.XQueryTree(
+            self.display, self.root, ctypes.byref(root),
+            ctypes.byref(parent), ctypes.byref(children), ctypes.byref(count),
+        )
+        windows = [children[index] for index in range(count.value)]
+        if children:
+            self.x11.XFree(children)
+        mapped = []
+        for window in windows:
+            attributes = XWindowAttributes()
+            with contextlib.suppress(XError), self._checked():
+                self.x11.XGetWindowAttributes(
+                    self.display, window, ctypes.byref(attributes),
+                )
+                if attributes.map_state == IS_VIEWABLE:
+                    mapped.append(window)
+        return mapped
 
     def origin(self, xid: int) -> tuple[int, int]:
-        reply = self.root.translate_coords(self._window(xid), 0, 0)
-        return reply.x, reply.y
+        x, y, child = ctypes.c_int(), ctypes.c_int(), Window()
+        with self._checked():
+            self.x11.XTranslateCoordinates(
+                self.display, xid, self.root, 0, 0, ctypes.byref(x),
+                ctypes.byref(y), ctypes.byref(child),
+            )
+        return x.value, y.value
 
     def _sync(self, pause: float = 0.03) -> None:
-        self.display.sync()
+        self.x11.XSync(self.display, 0)
         time.sleep(pause)
 
     def move(self, x: int, y: int) -> None:
-        self.xtest.fake_input(self.display, self.X.MotionNotify, x=x, y=y)
+        self.xtst.XTestFakeMotionEvent(self.display, -1, x, y, 0)
         self._sync(0.06)
+
+    def _button(self, button: int, press: bool) -> None:
+        self.xtst.XTestFakeButtonEvent(self.display, button, press, 0)
 
     def click(self, x: int, y: int) -> None:
         # Two presses on one spot inside the double-click time would be
@@ -882,33 +1395,37 @@ class XServer:
         if abs(x - last_x) < 6 and abs(y - last_y) < 6:
             time.sleep(max(0.0, 0.7 - (time.monotonic() - last_time)))
         self.move(x, y)
-        self.xtest.fake_input(self.display, self.X.ButtonPress, 1)
+        self._button(1, True)
         self._sync(0.05)
-        self.xtest.fake_input(self.display, self.X.ButtonRelease, 1)
+        self._button(1, False)
         self._sync()
         self._last_click = (time.monotonic(), x, y)
 
     def wheel(self, x: int, y: int, down: bool) -> None:
         self.move(x, y)
         button = 5 if down else 4
-        self.xtest.fake_input(self.display, self.X.ButtonPress, button)
-        self.xtest.fake_input(self.display, self.X.ButtonRelease, button)
+        self._button(button, True)
+        self._button(button, False)
         self._sync(0.15)
 
     def _keycode(self, name: str) -> int:
-        return self.display.keysym_to_keycode(self.XK.string_to_keysym(name))
+        keysym = self.x11.XStringToKeysym(name.encode())
+        return self.x11.XKeysymToKeycode(self.display, keysym)
+
+    def _key_event(self, code: int, press: bool) -> None:
+        self.xtst.XTestFakeKeyEvent(self.display, code, press, 0)
 
     def _tap(self, code: int) -> None:
-        self.xtest.fake_input(self.display, self.X.KeyPress, code)
-        self.xtest.fake_input(self.display, self.X.KeyRelease, code)
+        self._key_event(code, True)
+        self._key_event(code, False)
 
     def key(self, name: str, modifiers: tuple[str, ...] = ()) -> None:
         held = [self._keycode(modifier) for modifier in modifiers]
         for code in held:
-            self.xtest.fake_input(self.display, self.X.KeyPress, code)
+            self._key_event(code, True)
         self._tap(self._keycode(name))
         for code in reversed(held):
-            self.xtest.fake_input(self.display, self.X.KeyRelease, code)
+            self._key_event(code, False)
         self._sync(0.08)
 
     def type_text(self, text: str) -> None:
@@ -934,7 +1451,8 @@ class XServer:
             for char, code in mapped.items():
                 point = ord(char)
                 keysym = point if point < 0x100 else 0x01000000 | point
-                self.display.change_keyboard_mapping(code, [(keysym, keysym)])
+                syms = (KeySym * 2)(keysym, keysym)
+                self.x11.XChangeKeyboardMapping(self.display, code, 2, syms, 1)
             if mapped:
                 # Toolkits reload their keymap on MappingNotify; give them
                 # the time to do it before the first key arrives.
@@ -947,36 +1465,53 @@ class XServer:
 
     def focus(self, xid: int) -> None:
         """Give a window the keyboard, as a window manager does on click."""
-        self._window(xid).set_input_focus(
-            self.X.RevertToPointerRoot, self.X.CurrentTime,
-        )
+        with contextlib.suppress(XError), self._checked():
+            self.x11.XSetInputFocus(
+                self.display, xid, REVERT_TO_POINTER_ROOT, CURRENT_TIME,
+            )
+        self._sync(0.1)
+
+    def resize(self, xid: int, width: int, height: int) -> None:
+        """Resize a window, as a window manager does on its own."""
+        with self._checked():
+            self.x11.XResizeWindow(self.display, xid, width, height)
         self._sync(0.1)
 
     def close_window(self, xid: int) -> None:
         """Send WM_DELETE_WINDOW, as a window manager's close button does."""
-        from Xlib.protocol import event
-
-        window = self._window(xid)
-        message = event.ClientMessage(
-            window=window,
-            client_type=self.display.intern_atom("WM_PROTOCOLS"),
-            data=(32, [
-                self.display.intern_atom("WM_DELETE_WINDOW"),
-                self.X.CurrentTime, 0, 0, 0,
-            ]),
+        event = XEvent()
+        message = event.client
+        message.type = CLIENT_MESSAGE
+        message.window = xid
+        message.message_type = self.x11.XInternAtom(
+            self.display, b"WM_PROTOCOLS", 0,
         )
-        window.send_event(message, event_mask=self.X.NoEventMask)
-        self.display.sync()
+        message.format = 32
+        message.data[0] = self.x11.XInternAtom(
+            self.display, b"WM_DELETE_WINDOW", 0,
+        )
+        message.data[1] = CURRENT_TIME
+        self.x11.XSendEvent(self.display, xid, 0, 0, ctypes.byref(event))
+        self.x11.XSync(self.display, 0)
 
     def grab(self, box: Box | None = None) -> Any:
         from PIL import Image
 
         box = box or Box(0, 0, *self.size)
-        raw = self.root.get_image(
-            box.x, box.y, box.width, box.height, self.X.ZPixmap, 0xFFFFFFFF,
-        )
+        with self._checked():
+            image = self.x11.XGetImage(
+                self.display, self.root, box.x, box.y, box.width, box.height,
+                ALL_PLANES, Z_PIXMAP,
+            )
+        if not image:
+            raise XError(f"can't read the screen at {box}")
+        try:
+            stride = image.contents.bytes_per_line
+            raw = ctypes.string_at(image.contents.data, stride * box.height)
+        finally:
+            self.x11.XDestroyImage(image)
         return Image.frombytes(
-            "RGB", (box.width, box.height), raw.data, "raw", "BGRX",
+            "RGB", (box.width, box.height), raw, "raw", "BGRX", stride,
         )
 
     def ink(self, box: Box) -> float:
@@ -995,8 +1530,16 @@ class XServer:
 
     def painted(self, xid: int) -> bool:
         """True once a window shows anything but the black it maps with."""
-        geometry = self._window(xid).get_geometry()
-        box = Box(*self.origin(xid), geometry.width, geometry.height)
+        root = Window()
+        x, y = ctypes.c_int(), ctypes.c_int()
+        width, height, border, depth = (ctypes.c_uint() for _ in range(4))
+        with self._checked():
+            self.x11.XGetGeometry(
+                self.display, xid, ctypes.byref(root), ctypes.byref(x),
+                ctypes.byref(y), ctypes.byref(width), ctypes.byref(height),
+                ctypes.byref(border), ctypes.byref(depth),
+            )
+        box = Box(*self.origin(xid), width.value, height.value)
         _, brightest = self.grab(box).convert("L").getextrema()
         return brightest > 40
 
@@ -1086,11 +1629,15 @@ class Worker:
     x: XServer
     bus: str
     words: Any
+    # The size the main window is given once it opens, None for its own.
+    window: tuple[int, int] | None = None
     results: list[Result] = field(default_factory=list)
     app: AppProcess | None = None
     scenario: str = ""
     shots: int = 0
     origins: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # The prompts answered in the running session, in order.
+    asked: list[str] = field(default_factory=list)
 
     # Bookkeeping
 
@@ -1344,6 +1891,8 @@ class Worker:
                         f"start page after {time.monotonic() - started:.1f} s",
                         self.shot("window open"),
                     )
+                    if self.window:
+                        self.size_window(xid, *self.window)
                     return self.snap()
             time.sleep(0.25)
         self.record(
@@ -1354,6 +1903,37 @@ class Worker:
             self.shot("no window"),
         )
         raise StepFailed("the window did not open")
+
+    def size_window(self, xid: int, width: int, height: int) -> None:
+        """Resize the main window and wait for the interface to follow."""
+
+        def sized(snap: Snapshot) -> dict[str, Any] | None:
+            return next(
+                (
+                    window for window in snap.windows
+                    if window["xid"] == xid
+                    and window.get("size") == [width, height]
+                ),
+                None,
+            )
+
+        self.x.resize(xid, width, height)
+        window, snap = self.wait(sized, timeout=8)
+        # The layout settles once the Start button holds still.
+        self.need(
+            lambda snap: snap.find("button", "Start", page="start"),
+            "Start button",
+        )
+        main = next(
+            (window for window in snap.windows if window["xid"] == xid), {},
+        )
+        self.record(
+            "window resized", window is not None,
+            f"asked for {width}x{height}: window {main.get('size')}",
+            self.shot("window resized"),
+        )
+        if not window:
+            raise StepFailed("the window kept its size")
 
     def finish(self, how: str, close: Callable[[], object]) -> bool:
         """Close the window with `close` and time the process exit.
@@ -1443,24 +2023,28 @@ class Worker:
         label = self.ui.modes[mode]
 
         def find(snap: Snapshot) -> Widget | None:
-            return snap.find("radio", label, page="start")
+            return snap.find("toggle", label, page="start")
 
-        radio = self.reveal(find, f"{label} radio")
-        ink = self.click_text(radio)
-        checked, snap = self.wait(lambda snap: state(find(snap), "checked"))
+        toggle = self.reveal(find, f"{label} toggle")
+        ink = self.click_text(toggle)
+        # The scope card follows a moment later.
+        checked, snap = self.wait(
+            lambda snap: state(find(snap), "checked")
+            and self.ui.mode_shows(snap, mode)[0],
+        )
+        checked = state(find(snap), "checked")
         shows, detail = self.ui.mode_shows(snap, mode)
         others = [
-            other.text for other in snap.all("radio", page="start")
+            other.text for other in self.ui.mode_toggles(snap)
             if other.text != label and other.checked
         ]
         shot = self.shot(f"mode {mode}")
         if control:
             self.record(
                 control, checked and shows and not others and ink > 0.01,
-                f"clicked the text of {label!r} at "
-                f"{(radio.text_rect or radio.rect).center} "
-                f"({ink:.0%} ink): {'checked' if checked else 'NOT checked'}"
-                f", {detail}" + (f", also checked {others}" if others else ""),
+                f"clicked {label!r} at {toggle.rect.center} "
+                f"({ink:.0%} ink): {'on' if checked else 'NOT on'}"
+                f", {detail}" + (f", also on {others}" if others else ""),
                 shot,
             )
 
@@ -1481,45 +2065,286 @@ class Worker:
         snap = self.snap()
         rows = self.ui.progress_rows(snap)
         chart = snap.find("chart", dialog="Progress")
+        tiles = [
+            caption for caption in PROGRESS_TILES
+            if snap.find("label", caption, dialog="Progress")
+        ]
+        table = snap.find("table", dialog="Progress")
+        columns = tuple(table.columns) if table else ()
+        # The empty state has neither the chart nor the table.
+        filled = rows == 0 or (
+            chart is not None and columns == HISTORY_COLUMNS
+        )
         self.record(
-            control, rows is not None,
-            f"{action}: dialog open, "
+            control, rows is not None and len(tiles) == 6 and filled,
+            f"{action}: dialog open, {len(tiles)} of 6 tiles, "
             + ("empty state" if rows == 0 else f"{rows} rows")
             + (f", chart {chart.rect.width}x{chart.rect.height}" if chart
-               else ", no chart"),
+               else ", no chart")
+            + (f", columns {list(columns)}" if table else ""),
             self.shot("progress open"),
         )
         return rows
 
     def close_progress(self, how: str) -> None:
+        self.close_dialog("Progress", how)
+
+    def close_dialog(self, title: str, how: str) -> None:
+        """Close Progress or Words with Escape or its close button."""
         if how == "escape":
             self.x.key("Escape")
-            control, action = "Progress dialog: Escape", "pressed Escape"
+            control, action = f"{title} dialog: Escape", "pressed Escape"
         else:
             button = self.need(
-                lambda snap: self.ui.dialog_close(snap, "Progress"),
-                "Progress close button",
+                lambda snap: self.ui.dialog_close(snap, title),
+                f"{title} close button",
             )
-            control = "Progress dialog: close button"
+            control = f"{title} dialog: close button"
             action = self.click(button)
-        gone, _ = self.wait(lambda snap: self.ui.progress_dialog(snap) is None)
+        gone, _ = self.wait(
+            lambda snap: snap.find("dialog", title) is None,
+        )
         self.record(
             control, gone,
             f"{action}: dialog {'closed' if gone else 'still open'}",
-            self.shot(f"progress closed {how}"),
+            self.shot(f"{title} closed {how}"),
         )
         if not gone:
-            raise StepFailed("Progress did not close")
+            raise StepFailed(f"{title} did not close")
         self.focus_main()
 
-    def answer_for(self, prompt: str) -> str:
+    def words_shown(self, snap: Snapshot) -> tuple[int | None, int | None]:
+        """Rows the Words window shows and the count it gives for them.
+        No rows is the empty state."""
+        table = self.ui.words_table(snap)
+        rows = table.rows if table else None
+        if rows is None and self.ui.words_empty(snap):
+            rows = 0
+        return rows, self.words_count(snap)[0]
+
+    def words_count(self, snap: Snapshot) -> tuple[int | None, int | None]:
+        """Words shown and in all, from "42 of 999 words"."""
+        for label in snap.all("label", dialog=WORDS):
+            match = re.fullmatch(r"(\d+) of (\d+) words?", label.text)
+            if match:
+                return int(match[1]), int(match[2])
+        return None, None
+
+    def words_window(self) -> None:
+        """The Words window: its Show strip, search, group menu, sorting
+        and both ways to close it."""
+        ui = self.ui
+        action = self.click(self.need(ui.words_button, "Words button"))
+        dialog, snap = self.wait(ui.words_dialog, timeout=8)
+        if dialog is None:
+            self.record(
+                "Words button", False, f"{action}: no dialog",
+                self.shot("no words"),
+            )
+            raise StepFailed("Words did not open")
+        self.focus_dialog(WORDS)
+        self.need(
+            lambda snap: ui.dialog_close(snap, WORDS), "Words close button",
+        )
+        snap = self.snap()
+        rows, count = self.words_shown(snap)
+        # One row can hold two entries of the list that share a word.
+        total = self.words_count(snap)[1] or 0
+        opened = snap.find("toggle", SHOW[0], dialog=WORDS)
+        self.record(
+            "Words button", rows is not None and rows == count
+            and state(opened, "checked")
+            and len(self.words) - 5 < total <= len(self.words),
+            f"{action}: dialog open on {SHOW[0]!r} "
+            f"({'on' if state(opened, 'checked') else 'off'}), {rows} rows, "
+            f"count says {count} of {total}",
+            self.shot("words open"),
+        )
+
+        for show in SHOW:
+            self.words_show(show)
+        rows, _ = self.words_shown(self.snap())
+        self.record(
+            "Show 'All' lists every word", rows == total,
+            f"{rows} rows of {total} words",
+        )
+        self.words_sort()
+        self.words_wheel()
+        self.words_search(total)
+        self.words_group(total)
+
+        self.close_dialog(WORDS, "button")
+        self.click(self.need(ui.words_button, "Words button"))
+        self.need(ui.words_dialog, "Words dialog", timeout=8)
+        self.focus_dialog(WORDS)
+        self.close_dialog(WORDS, "escape")
+
+    def words_show(self, show: str) -> None:
+        """Click one toggle of the Show strip."""
+
+        def find(snap: Snapshot) -> Widget | None:
+            return snap.find("toggle", show, dialog=WORDS)
+
+        toggle = self.need(find, f"Show {show!r} toggle")
+        action = self.click(toggle)
+        _, snap = self.wait(lambda snap: state(find(snap), "checked"))
+        # The rows follow the toggle within the same event.
+        rows, count = self.words_shown(snap)
+        others = [
+            other.text for other in snap.all("toggle", dialog=WORDS)
+            if other.text != show and other.checked
+        ]
+        empty = self.ui.words_empty(snap)
+        self.record(
+            f"Words Show toggle {show!r}",
+            state(find(snap), "checked") and not others
+            and (rows == count if rows else empty is not None),
+            f"{action}: {'on' if state(find(snap), 'checked') else 'NOT on'}"
+            f", {rows} rows, count says {count}"
+            + (f", empty state {empty!r}" if not rows else "")
+            + (f", also on {others}" if others else ""),
+            self.shot(f"words show {show}"),
+        )
+
+    def words_sort(self) -> None:
+        """Click column headers: rank again turns the order around, another
+        column sorts by itself."""
+        ui = self.ui
+        last = str(max(word.id for word in self.words))
+        for column, wanted, first in (
+            ("#", ("#", False), last),
+            ("English", ("English", True), None),
+            ("#", ("#", True), "1"),
+        ):
+            table = self.need(ui.words_table, "Words table")
+            header = table.headers.get(column)
+            if header is None:
+                raise StepFailed(f"no {column!r} column header")
+            before = table.sort
+            self.x.click(*header.center)
+
+            def done(
+                snap: Any, wanted: Any = wanted, first: str | None = first,
+                column: str = column,
+            ) -> bool:
+                # The list moves back to its top a frame after the sort.
+                table = ui.words_table(snap)
+                return state(table, "sort") == wanted and (
+                    first is None or table.cell(column) == first
+                ) if table is not None else False
+
+            sorted_, snap = self.wait(done)
+            table = ui.words_table(snap)
+            cell = table.cell(column) if table else None
+            self.record(
+                f"Words sort by {column!r}",
+                sorted_ and (first is None or cell == first),
+                f"clicked the header at {header.center}: sort {before} -> "
+                f"{state(table, 'sort')}, top row {column} {cell!r}",
+                self.shot(f"words sort {'rank' if column == '#' else column}"),
+            )
+
+    def words_wheel(self) -> None:
+        """The mouse wheel over the list scrolls it."""
+        table = self.need(self.ui.words_table, "Words table")
+        x, y = (table.visible or table.rect).center
+        for _ in range(3):
+            self.x.wheel(x, y, down=True)
+        moved, snap = self.wait(
+            lambda snap: state(self.ui.words_table(snap), "first")
+            not in (None, table.first),
+        )
+        after = self.ui.words_table(snap)
+        self.record(
+            "Words list wheel", moved,
+            f"wheel down 3 times at ({x}, {y}): top row # "
+            f"{table.cell('#')!r} -> {after.cell('#') if after else None!r}",
+            self.shot("words wheel"),
+        )
+
+    def words_search(self, total: int) -> None:
+        """Search an English word, then something nothing matches."""
+        ui = self.ui
+        query = next(
+            word.english for word in self.words
+            if re.fullmatch(r"[a-z]{5,}", word.english)
+        )
+        for text, matches in ((query, True), ("qxzjv", False)):
+            entry = self.need(ui.words_search, "Words search")
+            self.fill(entry, text)
+            # The rows follow the text a moment later, so wait for them:
+            # some rows for a match, the empty state for none.
+            reached, snap = self.wait(
+                lambda snap, text=text, matches=matches:
+                state(ui.words_search(snap), "text") == text
+                and (self.words_shown(snap)[0] or 0) < total
+                and bool(self.words_shown(snap)[0]) == matches,
+            )
+            rows, count = self.words_shown(snap)
+            table = ui.words_table(snap)
+            english = table.cell("English") if table else None
+            empty = ui.words_empty(snap)
+            if matches:
+                ok = rows and rows == count and query in (english or "")
+                found = f"{rows} rows, count {count}, first {english!r}"
+            else:
+                ok = rows == 0 and empty == NO_MATCH
+                found = f"{rows} rows, empty state {empty!r}"
+            self.record(
+                f"Words search ({'match' if matches else 'no match'})",
+                reached and ok, f"typed {text!r}: {found}",
+                self.shot(f"words search {text}"),
+            )
+        entry = self.need(ui.words_search, "Words search")
+        self.click(entry)
+        self.x.key("a", ("Control_L",))
+        self.x.key("BackSpace")
+        cleared, snap = self.wait(
+            lambda snap: self.words_shown(snap)[0] == total,
+        )
+        self.record(
+            "Words search cleared", cleared,
+            f"Ctrl+A, Backspace: {self.words_shown(snap)[0]} rows of {total}",
+            self.shot("words search cleared"),
+        )
+
+    def words_group(self, total: int) -> None:
+        """Pick the last group from the menu, then All again."""
+        ui = self.ui
+        for key, back in (("End", False), ("Home", True)):
+            menu = self.need(ui.words_group, "Words group menu")
+            action = self.click(menu)
+            # As with the time per word, End and Home land on the same rows
+            # in both toolkits.
+            time.sleep(0.5)
+            self.x.key(key)
+            self.x.key("Return")
+            changed, snap = self.wait(
+                lambda snap, was=menu.text: state(ui.words_group(snap), "text")
+                not in (None, was),
+            )
+            group = state(ui.words_group(snap), "text")
+            rows, count = self.words_shown(snap)
+            ok = rows == total if back else 0 < (rows or 0) < total
+            self.record(
+                "Words group menu", changed and ok and rows == count,
+                f"{action}, {key}, Enter: {group!r}, {rows} rows, count "
+                f"{count}",
+                self.shot(f"words group {key}"),
+            )
+            self.focus_dialog(WORDS)
+
+    def word_for(self, prompt: str) -> Any:
         for word in self.words:
             if word.english == prompt:
-                return word.kana
+                return word
         raise StepFailed(f"no word has the prompt {prompt!r}")
 
+    def answer_for(self, prompt: str) -> str:
+        return self.word_for(prompt).kana
+
     def wrong_for(self, prompt: str) -> str:
-        word = next(word for word in self.words if word.english == prompt)
+        word = self.word_for(prompt)
         return next(
             guess for guess in ("ぬぬぬ", "ゑゑゑ", "zzz")
             if self.words.match(word, guess) is None
@@ -1553,8 +2378,9 @@ class Worker:
         changed, snap = self.wait(
             lambda snap: self.study_state(snap) != before,
         )
+        self.asked.append(prompt)
         finished = self.ui.page(snap) == "results"
-        previous = snap.beside("Previous word", page="study")
+        previous = self.ui.previous(snap)
         if not changed:
             outcome = "NOTHING HAPPENED"
         elif finished:
@@ -1597,6 +2423,7 @@ class Worker:
         self.record(control, prompt, evidence, self.shot(control))
         if not prompt:
             raise StepFailed("the session did not start")
+        self.asked = []
         self.focus_main()
         return snap
 
@@ -1629,8 +2456,8 @@ class Worker:
         self.launch("tour", ["--demo"])
 
         for mode in ("range", "difficult", "srs"):
-            self.choose_mode(mode, f"mode radio: {mode}")
-        self.check_boxes()
+            self.choose_mode(mode, f"mode toggle: {mode}")
+        self.group_rows()
         self.length_controls()
         self.timer_controls()
 
@@ -1638,11 +2465,13 @@ class Worker:
         self.close_progress("button")
         self.open_progress(ui.start_progress, "Progress button (start)")
         self.close_progress("escape")
+        self.words_window()
 
         self.choose_mode("range")
         self.range_error()
         self.fill(self.field("From"), "1")
         self.fill(self.field("To"), "3")
+        self.range_scope(1, 3)
         self.start("enter", "Enter in the To field")
         self.answer(None, "enter", "answer + Enter")
 
@@ -1659,26 +2488,35 @@ class Worker:
         prompt = self.need(ui.prompt, "prompt").text
         snap = self.answer(self.wrong_for(prompt), "submit", "Submit button")
         self.record(
-            "wrong answer marked wrong", ui.verdict(snap) == "Wrong",
+            "wrong answer marked wrong", ui.verdict(snap) == VERDICTS["wrong"],
             f"verdict {ui.verdict(snap)!r}, mistakes {ui.mistakes(snap)}",
         )
+        self.session_tally(snap)
         for _ in range(8):
             if ui.page(snap) != "study":
                 break
             snap = self.answer(None, "enter", "answer + Enter")
         title = ui.results_title(snap)
         self.record(
-            "range session runs to the end", title == "Session complete",
+            "range session runs to the end", title == RESULT_TITLES[0],
             f"page {ui.page(snap)}, title {title!r}",
         )
+        self.results_lists({prompt: "1 miss"})
 
         after_rows = self.open_progress(
             ui.results_progress, "Progress button (results)",
         )
+        table = self.snap().find("table", dialog="Progress")
+        mode, mistakes = (
+            (table.cell("Mode") or "", table.cell("Mistakes")) if table
+            else ("", None)
+        )
         self.record(
             "finished session listed in Progress",
-            rows is not None and after_rows == rows + 1,
-            f"rows {rows} -> {after_rows}",
+            rows is not None and after_rows == rows + 1
+            and mode.startswith("Range") and mistakes == "1",
+            f"rows {rows} -> {after_rows}, newest row "
+            f"{state(table, 'first')}",
         )
         self.close_progress("button")
         self.press(
@@ -1688,12 +2526,13 @@ class Worker:
         self.choose_mode("srs")
         self.toggle_timer("timer switch on again")
         self.start("click", "Start button")
-        self.time_out()
+        late_prompt = self.time_out()
         self.answer(None, "enter", "answer + Enter")
         self.press(
             "study", "Stop", "Stop button (after answers)",
-            lambda snap: ui.results_title(snap) == "Session stopped",
+            lambda snap: ui.results_title(snap) == RESULT_TITLES[1],
         )
+        self.results_lists({late_prompt: "1 late"})
         self.press(
             "results", "Continue", "Continue button", self.on_start_page,
         )
@@ -1711,13 +2550,14 @@ class Worker:
             else "window manager close",
         )
 
-    def check_boxes(self) -> None:
-        """Click the text of every category check box, twice."""
+    def group_rows(self) -> None:
+        """Click the text of every group's check box twice, then its row
+        away from the check box twice."""
         boxes = sorted(
             self.ui.categories(self.snap()), key=lambda box: box.rect.y,
         )
         for check in boxes:
-            name = check.text.split(" (")[0]
+            name = check.text
 
             def find(snap: Snapshot, text: str = check.text) -> Widget | None:
                 return snap.find("check", text, page="start")
@@ -1735,16 +2575,32 @@ class Worker:
                     f"{box.checked} -> {now}",
                     self.shot(f"category {name} {turn}"),
                 )
+            for turn in (1, 2):
+                box = self.reveal(find, f"{name} check box")
+                line = self.snap().line_of(box, page="start")
+                if not line:
+                    raise StepFailed(f"the {name} row shows nothing beside it")
+                # Its new count, at the far end of the row.
+                spot = line[-1]
+                action = self.click(spot)
+                flipped, now = self.wait_state(
+                    find, "checked", not box.checked,
+                )
+                self.record(
+                    f"group row {name!r}", flipped,
+                    f"{action}: check box {box.checked} -> {now}",
+                    self.shot(f"group row {name} {turn}"),
+                )
 
     def length_controls(self) -> None:
-        """The session length's arrow buttons and typing into it."""
+        """The session length's - and + buttons and typing into it."""
 
         def spin(snap: Snapshot) -> Widget | None:
             return snap.find("spin", page="start")
 
         for part, step in (("up", 1), ("down", -1)):
             box = self.reveal(spin, "session length")
-            arrow = getattr(box, part)
+            arrow = self.ui.length_step(self.snap(), part)
             if arrow is None or box.value is None:
                 raise StepFailed(f"session length has no {part} button")
             self.x.click(*arrow.center)
@@ -1760,6 +2616,73 @@ class Worker:
         self.record(
             "session length typed", typed, f"typed 5, Enter: value {now}",
             self.shot("length typed"),
+        )
+
+    def range_scope(self, start: int, end: int) -> None:
+        """The scope card counts the words of a valid range by status."""
+        size = end - start + 1
+        expected = f"{start}-{end}"
+        title, snap = self.wait(
+            lambda snap: expected in (self.ui.scope_title(snap) or ""),
+        )
+        title = self.ui.scope_title(snap)
+        heading = self.ui.scope_heading(snap)
+        counts = {
+            status: snap.beside(
+                status, page="start",
+                # Inside the card: the recent sessions name modes too.
+                where=lambda label: heading
+                and label.rect.y > heading.rect.y
+                and label.rect.x >= heading.rect.x,
+            )
+            for status in STATUSES
+        }
+        numbers = [
+            int(text) for text in counts.values() if text and text.isdigit()
+        ]
+        words = f"{size} word" + ("" if size == 1 else "s")
+        self.record(
+            "scope card (Word range)",
+            title is not None and words in title.casefold()
+            and len(numbers) == len(STATUSES) and sum(numbers) == size,
+            f"From {start}, To {end}: heading {title!r}, counts {counts}",
+            self.shot("range scope"),
+        )
+
+    def session_tally(self, snap: Snapshot) -> None:
+        """This session's counts agree with the strip above the prompt."""
+        tally = self.ui.tally(snap)
+        done = self.ui.done(snap)
+        wanted = {
+            "right": done[0] if done else None,
+            "missed": self.ui.mistakes(snap),
+            "late": self.ui.late(snap),
+        }
+        self.record(
+            "session tally", tally == wanted,
+            f"tally {tally}, strip says {wanted}",
+            self.shot("session tally"),
+        )
+
+    def results_lists(self, missed: dict[str, str]) -> None:
+        """The missed list names the words gone wrong or late, and a pill
+        stands for every word asked."""
+        snap = self.snap()
+        found = {
+            prompt: snap.beside(prompt, page="results") for prompt in missed
+        }
+        nothing = snap.find("label", NOTHING_MISSED, page="results")
+        self.record(
+            "results missed list", found == missed and nothing is None,
+            f"wanted {missed}, shows {found}"
+            + (", also 'Nothing missed.'" if nothing else ""),
+            self.shot("results missed"),
+        )
+        asked = {self.word_for(prompt).japanese for prompt in self.asked}
+        pills = sorted(pill.text for pill in self.ui.pills(snap))
+        self.record(
+            "results word pills", sorted(asked) == pills,
+            f"{len(pills)} pills {pills}, words asked {sorted(asked)}",
         )
 
     def timer_controls(self) -> None:
@@ -1811,8 +2734,11 @@ class Worker:
         if not flipped:
             raise StepFailed(f"{control} did nothing")
 
-    def time_out(self) -> None:
-        """Type an answer, don't send it, and let the time run out."""
+    def time_out(self) -> str:
+        """Type an answer, don't send it, and let the time run out.
+
+        Returns the prompt that ran out.
+        """
         ui = self.ui
         entry = self.need(
             lambda snap: snap.find("entry", page="study"), "answer field",
@@ -1831,11 +2757,12 @@ class Worker:
         late, snap = self.wait(
             lambda snap: ui.late(snap) == 1, timeout=HARD_SECONDS + 3,
         )
+        self.asked.append(prompt)
         field = snap.find("entry", page="study")
-        previous = snap.beside("Previous word", page="study")
+        previous = ui.previous(snap)
         self.record(
             "time runs out",
-            late and ui.verdict(snap) == TOO_SLOW
+            late and ui.verdict(snap) == VERDICTS["late"]
             and state(field, "text") == "" and previous == prompt,
             f"{prompt!r}: typed 'zzz', not sent: verdict "
             f"{ui.verdict(snap)!r}, late {ui.late(snap)}, answer field "
@@ -1844,6 +2771,7 @@ class Worker:
         )
         if not late:
             raise StepFailed("the time never ran out")
+        return prompt
 
     def range_error(self) -> None:
         """From larger than To must bring up an error that can be closed."""
@@ -1856,6 +2784,23 @@ class Worker:
         self.record(
             "From and To fields", fields == ("20", "10"),
             f"typed 20 and 10: From {fields[0]!r}, To {fields[1]!r}",
+        )
+        # A range that can't start shows the hint in place of the counts.
+        title, snap = self.wait(
+            lambda snap: (self.ui.scope_title(snap) or "").casefold()
+            == SCOPE_TITLES[0].casefold(),
+        )
+        heading = self.ui.scope_heading(snap)
+        hint = heading and snap.find(
+            "label", page="start",
+            where=lambda label: "most common word" in label.text
+            and label.rect.y > heading.rect.y,
+        )
+        self.record(
+            "scope card, From > To", title and hint,
+            f"heading {self.ui.scope_title(snap)!r}, hint "
+            f"{state(hint, 'text')!r}",
+            self.shot("range scope invalid"),
         )
         action = self.click(self.button("Start", page="start"))
         alert, snap = self.wait(
@@ -1884,6 +2829,18 @@ class Worker:
     def difficult_session(self) -> None:
         """Start the difficult words and stop before answering."""
         self.choose_mode("difficult")
+        snap = self.snap()
+        title = self.ui.scope_title(snap) or ""
+        match = re.search(r"(\d+)$", title)
+        hard = int(match[1]) if match else None
+        empty = snap.find("label", NO_DIFFICULT, page="start")
+        self.record(
+            "scope card (Difficult words)",
+            hard is not None and (hard == 0) == (empty is not None),
+            f"heading {title!r}"
+            + (f", says {empty.text!r}" if empty else ""),
+            self.shot("difficult scope"),
+        )
         action = self.click(self.button("Start", page="start"))
         _, snap = self.wait(
             lambda snap: self.ui.page(snap) == "study"
@@ -1891,8 +2848,9 @@ class Worker:
         )
         if snap.find("dialog", "Can't start"):
             self.record(
-                "Start button (difficult words)", True,
-                f"{action}: no difficult words yet, error dialog shown",
+                "Start button (difficult words)", hard == 0,
+                f"{action}: no difficult words yet, error dialog shown, "
+                f"scope card counted {hard}",
                 self.shot("difficult"),
             )
             self.focus_dialog("Can't start")
@@ -1900,8 +2858,9 @@ class Worker:
         else:
             self.record(
                 "Start button (difficult words)",
-                self.ui.page(snap) == "study",
-                f"{action}: now on the {self.ui.page(snap)} page",
+                self.ui.page(snap) == "study" and bool(hard),
+                f"{action}: now on the {self.ui.page(snap)} page, scope "
+                f"card counted {hard}",
                 self.shot("difficult"),
             )
             self.press(
@@ -2050,7 +3009,8 @@ def private_bus(folder: Path) -> Iterator[str]:
 
 
 def run_worker(
-    ui_name: str, size: str, out: Path, only: list[str] | None,
+    ui_name: str, size: str, window: tuple[int, int] | None, out: Path,
+    only: list[str] | None,
 ) -> int:
     if os.environ.get(WORKER_ENV) != "1" or not os.environ.get("DISPLAY"):
         print("--worker is for the script's own xvfb-run", file=sys.stderr)
@@ -2065,7 +3025,7 @@ def run_worker(
     out.mkdir(parents=True, exist_ok=True)
     ui = GtkUi() if ui_name == "gtk" else QtUi()
     with private_bus(out) as bus:
-        worker = Worker(ui, size, out, x, bus, WordList.load())
+        worker = Worker(ui, size, out, x, bus, WordList.load(), window)
         worker.run_all(only)
     report = [asdict(result) for result in worker.results]
     (out / "results.json").write_text(
@@ -2124,6 +3084,11 @@ def main(argv: list[str] | None = None) -> int:
         "--size", nargs="+", default=list(SIZES), metavar="WxH",
     )
     parser.add_argument(
+        "--window", metavar="WxH",
+        help="resize the app's window to this once it opens (default: the "
+        "size the app picks)",
+    )
+    parser.add_argument(
         "--scenario", nargs="+", choices=SCENARIOS,
         help="run only these scenarios (default: all)",
     )
@@ -2136,11 +3101,24 @@ def main(argv: list[str] | None = None) -> int:
         "--worker", action="store_true", help=argparse.SUPPRESS,
     )
     args = parser.parse_args(argv)
-    for size in args.size:
+    for size in [*args.size, *([args.window] if args.window else [])]:
         if not re.fullmatch(r"\d+x\d+", size):
-            parser.error(f"--size wants WIDTHxHEIGHT, got {size!r}")
+            parser.error(f"--size and --window want WxH, got {size!r}")
+    window = (
+        tuple(int(part) for part in args.window.split("x"))
+        if args.window else None
+    )
+    if window:
+        for size in args.size:
+            screen = [int(part) for part in size.split("x")]
+            if window[0] > screen[0] or window[1] > screen[1]:
+                parser.error(
+                    f"a {args.window} window does not fit a {size} screen",
+                )
     if args.worker:
-        return run_worker(args.ui[0], args.size[0], args.out, args.scenario)
+        return run_worker(
+            args.ui[0], args.size[0], window, args.out, args.scenario,
+        )
 
     for tool in ("xvfb-run", "Xvfb", "dbus-daemon"):
         if shutil.which(tool) is None:
@@ -2155,8 +3133,8 @@ def main(argv: list[str] | None = None) -> int:
     runs: dict[str, list[Result] | None] = {}
     for ui in args.ui:
         for size in args.size:
-            name = f"{ui} {size}"
-            folder = out / f"{ui}-{size}"
+            name = f"{ui} {size}" + (f" {args.window}" if window else "")
+            folder = out / name.replace(" ", "-")
             if folder.exists():
                 shutil.rmtree(folder)
             command = [
@@ -2164,6 +3142,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.executable, str(Path(__file__).resolve()), "--worker",
                 "--ui", ui, "--size", size, "--out", str(folder),
             ]
+            if args.window:
+                command += ["--window", args.window]
             if args.scenario:
                 command += ["--scenario", *args.scenario]
             completed = subprocess.run(

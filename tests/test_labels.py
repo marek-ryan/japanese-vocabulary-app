@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from functools import cmp_to_key
+from types import SimpleNamespace
 
 import pytest
 
@@ -247,6 +248,24 @@ def test_answer_states_without_the_timer(words):
     assert labels.answer_text(wrong) == "いいえ"
 
 
+@pytest.mark.parametrize(
+    ("text", "caption"),
+    [
+        ("仕事", "Kanji"),
+        ("歩く", "Kanji"),
+        ("バス停", "Kanji"),
+        ("それ", "Hiragana"),
+        ("あるく", "Hiragana"),
+        ("テレビ", "Katakana"),
+        ("コーヒー", "Katakana"),
+        ("ﾊﾞｽ", "Katakana"),
+        ("サボる", "Kana"),
+    ],
+)
+def test_japanese_caption_follows_the_script(text, caption):
+    assert labels.japanese_caption(text) == caption
+
+
 def test_late_on_results_and_history():
     record = SessionRecord(
         finished=datetime(2026, 10, 6, 20, 15), mode=Mode.SRS, words=8,
@@ -300,3 +319,183 @@ def test_overview_values_cover_every_tile():
     assert set(labels.START_STATS) <= set(values)
     assert list(labels.PROGRESS_STATS)[-1] == "late"
     assert values["late"] == "7"
+
+
+def given(words, word_id, state):
+    """An answer to word `word_id` that went as `state` says."""
+    word = words.get(word_id)
+    fields = {
+        "correct": {},
+        "wrong": {"answer": "x", "correct": False, "matched": None},
+        "late": {"answer": "", "correct": False, "matched": None, "late": True},
+        "again": {"borrowed": True},
+    }[state]
+    return answer(words, word=word, matched=fields.pop("matched", word), **fields)
+
+
+def test_session_counts_follow_the_session():
+    session = SimpleNamespace(done=4, mistakes=2, late=1)
+    counts = labels.session_counts(session)
+    assert list(counts) == [key for key, _ in labels.SESSION_COUNTS]
+    assert counts == {"right": 4, "missed": 2, "late": 1}
+
+
+def test_slots_fill_in_the_order_words_are_done(words):
+    results = [
+        given(words, 1, "wrong"),
+        given(words, 2, "correct"),
+        given(words, 3, "late"),
+        given(words, 1, "late"),
+        given(words, 1, "correct"),
+        given(words, 4, "again"),
+        given(words, 3, "correct"),
+    ]
+    assert labels.session_slots(results, 5) == [
+        "correct", "wrong", "late", None, None,
+    ]
+    assert labels.session_slots([], 3) == [None, None, None]
+
+
+def test_a_word_typed_right_twice_takes_one_slot(words):
+    results = [given(words, 1, "correct"), given(words, 1, "correct")]
+    assert labels.session_slots(results, 2) == ["correct", None]
+
+
+def test_a_session_up_to_the_limit_keeps_a_slot_per_word(words):
+    results = [given(words, word_id, "correct") for word_id in (1, 2)]
+    slots = labels.session_slots(results, labels.MAX_SLOTS)
+    assert slots == ["correct", "correct"] + [None] * (labels.MAX_SLOTS - 2)
+
+
+def test_a_long_session_shares_slots_between_words(words):
+    # 100 words in 40 slots: runs of 2 and 3, the first two 1-2 and 3-5.
+    results = [
+        given(words, 1, "correct"),
+        given(words, 2, "late"),
+        given(words, 2, "correct"),
+        given(words, 3, "wrong"),
+        given(words, 3, "correct"),
+        given(words, 4, "correct"),
+    ]
+    slots = labels.session_slots(results, 100)
+    assert slots == ["late"] + [None] * (labels.MAX_SLOTS - 1)
+    slots = labels.session_slots([*results, given(words, 5, "correct")], 100)
+    assert slots[:3] == ["late", "wrong", None]
+
+
+def test_the_whole_list_fits_the_strip(words):
+    results = [given(words, word.id, "correct") for word in words]
+    slots = labels.session_slots(results, len(words))
+    assert slots == ["correct"] * labels.MAX_SLOTS
+    assert labels.session_slots([], len(words)) == [None] * labels.MAX_SLOTS
+
+
+def test_missed_words_count_misses_and_late_answers(words):
+    results = [
+        given(words, 2, "late"),
+        given(words, 1, "wrong"),
+        given(words, 2, "wrong"),
+        given(words, 1, "wrong"),
+        given(words, 3, "correct"),
+        given(words, 1, "correct"),
+    ]
+    assert labels.missed_words(results) == [
+        labels.MissedWord(words.get(2), misses=1, late=1),
+        labels.MissedWord(words.get(1), misses=2, late=0),
+    ]
+    assert labels.missed_words(results[4:]) == []
+
+
+def test_session_words_keep_the_worst_answer(words):
+    results = [
+        given(words, 1, "correct"),
+        given(words, 2, "late"),
+        given(words, 2, "wrong"),
+        given(words, 3, "again"),
+        given(words, 3, "correct"),
+        given(words, 4, "wrong"),
+        given(words, 4, "late"),
+    ]
+    assert [
+        (word.id, state) for word, state in labels.session_words(results)
+    ] == [(1, "correct"), (2, "wrong"), (3, "correct"), (4, "wrong")]
+
+
+def test_a_word_that_came_back_shows_how_it_ended(words):
+    # Typed right after it came back it is done, as in the slot strip; a
+    # miss on the way still shows, and one never typed right stays "again".
+    results = [
+        given(words, 1, "again"),
+        given(words, 1, "correct"),
+        given(words, 2, "again"),
+        given(words, 2, "wrong"),
+        given(words, 2, "correct"),
+        given(words, 3, "again"),
+        given(words, 3, "late"),
+        given(words, 4, "again"),
+    ]
+    assert [
+        (word.id, state) for word, state in labels.session_words(results)
+    ] == [(1, "correct"), (2, "wrong"), (3, "late"), (4, "again")]
+    assert labels.session_slots(results, 4) == [
+        "correct", "wrong", None, None,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("percent", "state"),
+    [(None, None), (100, "correct"), (80, "correct"), (79, None),
+     (60, None), (59, "late"), (0, "late")],
+)
+def test_score_state(percent, state):
+    assert labels.score_state(percent) == state
+
+
+def test_every_answer_state_has_a_chip(words):
+    states = {
+        labels.answer_state(given(words, 1, state))
+        for state in ("correct", "wrong", "late", "again")
+    }
+    assert states == set(labels.VERDICT_CHIPS)
+
+
+def test_count_texts():
+    assert labels.missed_count_text(1, 0) == "1 miss"
+    assert labels.missed_count_text(2, 1) == "2 misses, 1 late"
+    assert labels.missed_count_text(0, 3) == "3 late"
+    assert labels.mastered_text(12) == "12 mastered"
+
+
+def overview(**fields):
+    values = {
+        "studied": 30, "due": 4, "new_today": 6, "mastered": 2,
+        "difficult": 5, "accuracy": 81, "categories": (),
+    }
+    return Overview(**{**values, **fields})
+
+
+def test_next_session_text_by_mode():
+    text = labels.next_session_text
+    assert text(Mode.SRS, overview(), 20, 10, None) == (
+        "Next: up to 4 reviews + 6 new"
+    )
+    assert text(Mode.SRS, overview(due=1, new_today=0), 20, 10, None) == (
+        "Next: up to 1 review"
+    )
+    assert text(Mode.SRS, overview(due=0, new_today=0), 20, 10, None) == (
+        "Next: nothing due or new today"
+    )
+    assert text(Mode.SRS, overview(due=25), 20, 10, None) == (
+        "Next: up to 20 reviews"
+    )
+    assert text(Mode.RANGE, overview(), 20, 10, 5) == "Next: up to 5 words"
+    assert text(Mode.RANGE, overview(), 20, 10, None) == (
+        "Next: pick a valid range"
+    )
+    assert text(Mode.DIFFICULT, overview(), 3, 10, None) == (
+        "Next: up to 3 difficult"
+    )
+    assert text(Mode.DIFFICULT, overview(difficult=0), 3, 10, None) == (
+        "Next: no difficult words yet"
+    )
+    assert text(Mode.SRS, None, 20, 10, None) == "Next: -"
