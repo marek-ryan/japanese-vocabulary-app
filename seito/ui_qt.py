@@ -1785,7 +1785,9 @@ class StartPage(QWidget):
             self.side.setMaximumWidth(WIDGET_SIZE_MAX)
         else:
             self._columns.setDirection(QBoxLayout.Direction.LeftToRight)
-            self._columns.setContentsMargins(24, 20, 24, 20)
+            # Centering keeps the block clear of the edges. The margin only
+            # shows in a window too short for it, before the page scrolls.
+            self._columns.setContentsMargins(24, 8, 24, 8)
             self._center.setAlignment(self._block, Qt.AlignmentFlag.AlignVCenter)
             self.side.setFixedWidth(SIDE_WIDTH)
         self._fit_recent()

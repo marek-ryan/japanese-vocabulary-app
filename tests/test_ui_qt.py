@@ -102,6 +102,15 @@ def _close_window(app: QApplication, window: ui_qt.MainWindow) -> None:
 
 
 @pytest.fixture
+def real_fonts(qapp):
+    """Skip a test that measures text where Qt finds no font, as on the
+    offscreen platform on Windows: every character is then a box."""
+    metrics = QFontMetrics(qapp.font())
+    if metrics.horizontalAdvance("i") == metrics.horizontalAdvance("W"):
+        pytest.skip("needs an installed font")
+
+
+@pytest.fixture
 def window(qapp, ctx):
     win = _open_window(qapp, ctx)
     yield win
@@ -1397,7 +1406,7 @@ def test_long_results_keep_every_word_and_continue_in_reach(
     assert window.stack.currentWidget() is window.start_page
 
 
-def test_short_results_fit_without_taking_focus(qapp, window):
+def test_short_results_fit_without_taking_focus(qapp, window, real_fonts):
     window.resize(1200, 760)
     start_range(window, 1, 3)
     answer(window, "ちがう")
@@ -1603,7 +1612,9 @@ def test_progress_shows_tiles_chart_and_history(qapp, demo_window):
     assert all(not axes.get_title(loc="left") for axes in figure.axes)
 
 
-def test_chart_gets_a_font_that_is_installed(qapp, demo_window, monkeypatch):
+def test_chart_gets_a_font_that_is_installed(
+    qapp, demo_window, monkeypatch, real_fonts,
+):
     # The first family asked for is missing, as Segoe UI Variable is on
     # Windows 10.
     missing = QFont(qapp.font())
@@ -1808,7 +1819,7 @@ def ends_on_a_column(dialog: ui_qt.WordsDialog) -> bool:
     )
 
 
-def test_words_columns_fit_as_in_gtk(qapp, demo_window):
+def test_words_columns_fit_as_in_gtk(qapp, demo_window, real_fonts):
     dialog = open_words(demo_window)
     # GTK's default size: the window's, less the margins around a dialog.
     dialog.resize(ui_qt.WINDOW_SIZE - ui_qt.DIALOG_MARGINS)
@@ -1904,7 +1915,7 @@ def test_words_show_follows_the_progress_tiles(demo_window, demo_ctx):
     )
 
 
-def test_words_filters_stack_in_a_narrow_dialog(qapp, demo_window):
+def test_words_filters_stack_in_a_narrow_dialog(qapp, demo_window, real_fonts):
     dialog = open_words(demo_window)
     dialog.resize(900, 560)
     qapp.processEvents()
@@ -2267,10 +2278,10 @@ def test_wheel_leaves_the_timer_level_alone_until_it_has_focus(window):
 
 def test_start_page_fits_without_scrolling(qapp, window):
     window.resize(ui_qt.WINDOW_SIZE)
-    qapp.processEvents()
     page = window.start_page
+    # Going from one column to two takes the layout more than one pass.
+    wait_for(lambda: page.scroller.verticalScrollBar().maximum() == 0)
     assert page.mode is Mode.SRS and page.timer_row.isVisible()
-    assert page.scroller.verticalScrollBar().maximum() == 0
     # Two columns: the day's numbers and Start beside the settings.
     side = page.side
     assert side.width() == ui_qt.SIDE_WIDTH
@@ -2742,7 +2753,7 @@ def field_top(window: ui_qt.MainWindow) -> int:
     return edit.mapTo(window, QPoint(0, 0)).y()
 
 
-def test_answer_field_stays_put(qapp, window, words):
+def test_answer_field_stays_put(qapp, window, words, real_fonts):
     sister = words.get(89)
     start_range(window, 89, 89)
     tops = {field_top(window)}
@@ -2773,7 +2784,7 @@ def test_long_answer_does_not_widen_the_window(qapp, window):
     assert window.width() == 560
 
 
-def test_start_page_fits_a_narrow_window(qapp, demo_window):
+def test_start_page_fits_a_narrow_window(qapp, demo_window, real_fonts):
     # 480 leaves room for the wider Windows style; Fusion needs under 360.
     demo_window.resize(480, 640)
     qapp.processEvents()
