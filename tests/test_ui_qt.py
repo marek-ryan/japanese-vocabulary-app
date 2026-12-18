@@ -10,6 +10,7 @@ session sets. SEITO_QT_PLATFORM picks another platform plugin on purpose.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -22,13 +23,19 @@ from pathlib import Path
 import pytest
 
 os.environ["QT_QPA_PLATFORM"] = os.getenv("SEITO_QT_PLATFORM", "offscreen")
+# A desktop's Qt theme plugin, such as qt6ct, brings its own palette and
+# font, which would decide light or dark and the font metrics here.
+for name in ("QT_QPA_PLATFORMTHEME", "QT_STYLE_OVERRIDE"):
+    os.environ.pop(name, None)
 pytest.importorskip("PySide6.QtWidgets")
 
 from matplotlib.colors import to_hex
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QFontDatabase,
+    QFontMetrics,
     QInputMethodEvent,
     QKeySequence,
     QPalette,
@@ -37,22 +44,31 @@ from PySide6.QtGui import (
 )
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QAbstractButton,
     QAbstractItemView,
+    QAbstractSpinBox,
     QApplication,
+    QBoxLayout,
+    QCheckBox,
     QComboBox,
+    QFrame,
+    QLabel,
     QMessageBox,
-    QSpinBox,
     QStyle,
     QStyleOptionButton,
-    QStyleOptionSpinBox,
     QTableView,
     QWidget,
 )
 
 from seito import labels, ui_qt
+from seito import theme as colors
 from seito.paths import DB_NAME
-from seito.session import Settings, Status, TimerLevel
+from seito.session import (
+    MAX_LENGTH,
+    Settings,
+    Status,
+    TimerLevel,
+    difficult_rows,
+)
 from seito.srs import Progress
 from seito.store import Mode, Store, StoreError
 from seito.words import Word
@@ -83,6 +99,15 @@ def _close_window(app: QApplication, window: ui_qt.MainWindow) -> None:
     window.deleteLater()
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
+
+
+@pytest.fixture
+def real_fonts(qapp):
+    """Skip a test that measures text where Qt finds no font, as on the
+    offscreen platform on Windows: every character is then a box."""
+    metrics = QFontMetrics(qapp.font())
+    if metrics.horizontalAdvance("i") == metrics.horizontalAdvance("W"):
+        pytest.skip("needs an installed font")
 
 
 @pytest.fixture
@@ -144,30 +169,16 @@ def click(widget: QWidget, pos: QPoint | None = None) -> None:
     QApplication.processEvents()
 
 
-def click_text(button: QAbstractButton) -> None:
-    """Click the middle of a check box's or radio button's label text."""
+def click_text(box: QCheckBox) -> None:
+    """Click the middle of a check box's label text."""
     option = QStyleOptionButton()
-    button.initStyleOption(option)
-    element = (
-        QStyle.SubElement.SE_RadioButtonContents
-        if button.metaObject().className() == "QRadioButton"
-        else QStyle.SubElement.SE_CheckBoxContents
+    box.initStyleOption(option)
+    rect = box.style().subElementRect(
+        QStyle.SubElement.SE_CheckBoxContents, option, box,
     )
-    rect = button.style().subElementRect(element, option, button)
-    text_width = button.fontMetrics().horizontalAdvance(button.text())
+    text_width = box.fontMetrics().horizontalAdvance(box.text())
     assert text_width > 20 and rect.width() >= text_width, "label is clipped"
-    click(button, QPoint(rect.left() + text_width // 2, rect.center().y()))
-
-
-def click_spin_arrow(spin: QSpinBox, up: bool = True) -> None:
-    option = QStyleOptionSpinBox()
-    spin.initStyleOption(option)
-    sub = QStyle.SubControl
-    control = sub.SC_SpinBoxUp if up else sub.SC_SpinBoxDown
-    rect = spin.style().subControlRect(
-        QStyle.ComplexControl.CC_SpinBox, option, control, spin,
-    )
-    click(spin, rect.center())
+    click(box, QPoint(rect.left() + text_width // 2, rect.center().y()))
 
 
 def ime_commit(widget: QWidget, text: str, preedit: str = "") -> None:
@@ -212,10 +223,19 @@ def type_into(edit: QWidget, text: str) -> None:
 
 def start_range(window: ui_qt.MainWindow, start: int, end: int) -> None:
     page = window.start_page
-    click_text(page.mode_buttons[Mode.RANGE])
+    click(page.mode_buttons[Mode.RANGE])
     type_into(page.from_edit, str(start))
     type_into(page.to_edit, str(end))
     click(page.start_button)
+
+
+def assert_waiting(page: ui_qt.StudyPage) -> None:
+    """No answer of this session yet: the previous word's card says so."""
+    assert not page.verdict_label.isVisibleTo(page)
+    placeholder = page.side_stack.currentWidget()
+    assert placeholder is page.side_stack.widget(0)
+    assert placeholder.text() == labels.SIDE_PLACEHOLDER
+    assert not page.results
 
 
 def message_text(window: ui_qt.MainWindow) -> str:
@@ -252,15 +272,23 @@ def test_demo_title(demo_window):
 def test_window_fits_a_small_laptop_screen(demo_window):
     hint = demo_window.minimumSizeHint()
     assert hint.width() <= 1366 and hint.height() <= 700
-    click(demo_window.start_page.progress_button)
+    click(demo_window.progress_button)
     dialog = demo_window.progress_dialog
     assert dialog.minimumSizeHint().height() <= 700
     assert dialog.maximumSize().height() == QWIDGETSIZE_MAX
-    click(demo_window.start_page.words_button)
+    click(demo_window.words_button)
     words = demo_window.words_dialog
     hint = words.minimumSizeHint()
     assert hint.width() <= 1366 and hint.height() <= 700
     assert words.maximumSize().height() == QWIDGETSIZE_MAX
+
+
+def test_window_opens_at_its_design_size(window):
+    assert ui_qt.WINDOW_SIZE == QSize(1000, 640)
+    # Shrunk only where the screen is smaller.
+    available = window.screen().availableGeometry()
+    assert window.width() == min(1000, int(available.width() * 0.92))
+    assert window.height() == min(640, int(available.height() * 0.9))
 
 
 def test_window_resizes_freely(qapp, window):
@@ -285,12 +313,120 @@ def test_start_screen_shows_overview(demo_window, demo_ctx):
     names = [tile.name_label.text() for tile in stats.values()]
     assert names == ["Due today", "New today", "Studied", "Accuracy"]
     page = demo_window.start_page
-    labels = [box.text() for box in page.category_boxes.values()]
-    assert labels[0] == "Beginner (1-200)"
-    assert labels[4] == "Expert (801-1000)"
+    # Due and New are the hero's large numbers, the others tiles.
+    for key in ("due", "new"):
+        assert stats[key].value_label.property("role") == "hero-number"
+    assert page.studied_total.text() == "/ 999"
+    assert page.studied_bar.value() == overview.studied
+    assert page.studied_bar.maximum() == 999
+    assert page.mastered_label.text() == f"{overview.mastered} mastered"
+    names = [box.text() for box in page.category_boxes.values()]
+    assert names[0] == "Beginner" and names[4] == "Expert"
+    assert page.category_ranks[1].text() == "1-200"
+    assert page.category_ranks[5].text() == "801-1000"
     beginner = page.category_counts[1].text()
     assert beginner == f"{overview.categories[0].new} new"
     assert page.category_counts[5].text() == "200 new"
+    # Each group's meter fills with the words started in it.
+    meter = page.category_meters[1]
+    assert meter.maximum() == 200
+    assert meter.value() == 200 - overview.categories[0].new
+    assert page.category_meters[5].value() == 0
+
+
+def test_start_page_lists_the_recent_sessions(qapp, demo_window, demo_ctx):
+    page = demo_window.start_page
+    history = demo_ctx.history()
+    assert len(history) > 4
+    rows = [
+        page.recent_rows.itemAt(index).widget()
+        for index in range(page.recent_rows.count())
+    ]
+    assert len(rows) == 4
+    # Newest first: date, what was studied and the score.
+    for row, record in zip(rows, reversed(history[-4:]), strict=True):
+        texts = [label.text() for label in row.findChildren(QLabel)]
+        assert texts == [
+            ui_qt.short_date(record.finished), record.mode_label,
+            labels.percent_text(record.percent),
+        ]
+    assert page.date_label.text() == ui_qt.long_date(demo_ctx.today()).upper()
+
+
+def assert_start_below_recent(page: ui_qt.StartPage) -> None:
+    recent = page.recent_rows.parentWidget()
+    start = page.start_button
+    rows = sum(
+        page.recent_rows.itemAt(index).widget().isVisible()
+        for index in range(page.recent_rows.count())
+    )
+    assert page.recent_rows.geometry().height() == 30 * rows
+    assert start.y() - (recent.y() + recent.height()) == 16
+    assert start.width() == recent.width()
+
+
+@pytest.mark.parametrize("size", [(1200, 760), (1000, 640)])
+def test_start_finishes_level_with_the_options(qapp, demo_window, size):
+    demo_window.resize(*size)
+    page = demo_window.start_page
+    start = page.start_button
+    for mode in (Mode.SRS, Mode.RANGE, Mode.DIFFICULT):
+        click(page.mode_buttons[mode])
+        qapp.processEvents()
+        last = page.scope_card
+        if mode is Mode.SRS:
+            last = page.categories_card.rows[-1]
+        assert last.isVisible()
+        assert_start_below_recent(page)
+        assert page.recent_rows.geometry().height() == 120
+        assert start.size() == QSize(340, 48)
+        assert page.scroller.verticalScrollBar().maximum() == 0
+        bottom = start.mapTo(page, QPoint(0, start.height())).y()
+        end = last.mapTo(page, QPoint(0, last.height())).y()
+        assert abs(bottom - end) <= 2
+        top = page.options.mapTo(page, QPoint())
+        assert top.x() - start.mapTo(page, QPoint(start.width(), 0)).x() == 24
+        assert abs(top.y() - (page.height() - bottom)) <= 2
+
+
+def test_stacked_start_stays_above_the_options(qapp, demo_window):
+    demo_window.resize(620, 1400)
+    page = demo_window.start_page
+    page.refresh()
+    qapp.processEvents()
+    start = page.start_button
+    bottom = start.mapTo(page, QPoint(0, start.height())).y()
+    for mode in (Mode.SRS, Mode.DIFFICULT, Mode.RANGE):
+        click(page.mode_buttons[mode])
+        if mode is Mode.RANGE:
+            type_into(page.to_edit, "0")
+            wait_for(
+                lambda: page.scope_title.text() == labels.RANGE_TITLE.upper()
+            )
+        assert_start_below_recent(page)
+        assert page.recent_rows.geometry().height() == 90
+        assert start.mapTo(page, QPoint(0, start.height())).y() == bottom
+        assert page.options.mapTo(page, QPoint()).y() == bottom + 24
+    demo_window.resize(ui_qt.WINDOW_SIZE)
+    qapp.processEvents()
+    assert page.recent_rows.geometry().height() == 120
+
+
+def test_start_page_without_sessions(window):
+    page = window.start_page
+    rows = page.recent_rows
+    assert rows.count() == 1
+    assert rows.itemAt(0).widget().text() == labels.NO_SESSIONS
+    assert_start_below_recent(page)
+    assert page.stats["due"].value_label.text() == "0"
+    # Only Beginner is checked at first.
+    overview = window.ctx.overview()
+    assert page.next_label.text() == labels.next_session_text(
+        Mode.SRS, overview, 20, overview.categories[0].new, None,
+    )
+    assert page.next_label.text().startswith("Next: up to ")
+    click_text(page.category_boxes[1])
+    assert page.next_label.text() == "Next: nothing due or new today"
 
 
 def test_counts_are_read_again_on_a_new_day(qapp, window, ctx, clock):
@@ -327,16 +463,75 @@ def test_counts_are_read_again_at_midnight(window, ctx, clock):
     assert timer.interval() == (24 * 3600 + 1) * 1000
 
 
-def test_mode_radios_toggle_from_their_text(window):
+def test_mode_strip_picks_one_mode(window):
     page = window.start_page
+    buttons = page.mode_buttons
     assert page.mode is Mode.SRS
+    assert page.mode_strip.group.exclusive()
+    assert [button.text() for button in buttons.values()] == list(
+        labels.MODE_TITLES.values()
+    )
+    for mode, button in buttons.items():
+        assert button.toolTip() == labels.MODE_CHOICES[mode]
     for mode in (Mode.RANGE, Mode.DIFFICULT, Mode.SRS):
-        click_text(page.mode_buttons[mode])
+        click(buttons[mode])
         assert page.mode is mode
+        assert [button.isChecked() for button in buttons.values()] == [
+            key is mode for key in buttons
+        ]
         # Unused controls are hidden, as in the GTK version.
         assert page.from_edit.isVisibleTo(page) is (mode is Mode.RANGE)
         assert page.length_spin.isVisibleTo(page) is (mode is not Mode.RANGE)
         assert page.categories_card.isVisibleTo(page) is (mode is Mode.SRS)
+        # Range and Difficult show what they cover in place of the groups.
+        assert page.scope_card.isVisibleTo(page) is (mode is not Mode.SRS)
+    # A click on the checked mode leaves it checked.
+    click(buttons[Mode.SRS])
+    assert page.mode is Mode.SRS and buttons[Mode.SRS].isChecked()
+
+
+def scope_texts(page: ui_qt.StartPage) -> list[str]:
+    return [label.text() for label in page.scope_card.findChildren(QLabel)]
+
+
+def test_scope_card_counts_the_range(qapp, demo_window):
+    page = demo_window.start_page
+    click(page.mode_buttons[Mode.RANGE])
+    type_into(page.from_edit, "1")
+    type_into(page.to_edit, "200")
+    # Counted once the typing settles.
+    wait_for(lambda: page.scope_title.text() == "RANKS 1-200  ·  200 WORDS")
+    texts = scope_texts(page)
+    counts = {
+        name: int(texts[texts.index(name) + 1])
+        for name in labels.STATUS_NAMES.values()
+    }
+    assert sum(counts.values()) == 200 and counts["New"] < 200
+    assert page.next_label.text() == "Next: up to 200 words"
+    page.to_edit.setText("5000")
+    hint = labels.range_hint(demo_window.ctx.words)
+    wait_for(lambda: hint in scope_texts(page))
+
+
+def test_scope_card_lists_difficult_words(demo_window, demo_ctx):
+    page = demo_window.start_page
+    click(page.mode_buttons[Mode.DIFFICULT])
+    hard = difficult_rows(demo_ctx.word_rows())
+    # Difficult words that are also due count, as in the mode's hint and
+    # the session it starts.
+    assert any(row.status is Status.DUE for row in hard)
+    assert len(hard) == demo_ctx.overview().difficult
+    assert page.scope_title.text() == f"DIFFICULT WORDS  ·  {len(hard)}"
+    texts = scope_texts(page)
+    # The hardest few, the ones the session asks first.
+    listed = [row for row in hard if row.word.japanese in texts]
+    assert listed == hard[:ui_qt.SCOPE_ROWS]
+
+
+def test_scope_card_without_difficult_words(window):
+    page = window.start_page
+    click(page.mode_buttons[Mode.DIFFICULT])
+    assert labels.NO_DIFFICULT_WORDS in scope_texts(page)
 
 
 def test_category_boxes_toggle_from_their_text(window):
@@ -350,14 +545,22 @@ def test_category_boxes_toggle_from_their_text(window):
     assert not boxes[2].isChecked()
 
 
-def test_session_length_arrows_and_typing(window, ctx):
-    spin = window.start_page.length_spin
+def test_session_length_steppers_and_typing(window, ctx):
+    page = window.start_page
+    spin = page.length_spin
+    # The minus and plus buttons beside the number step it, as
+    # Adw.SpinRow's do; the field draws no arrows of its own.
+    assert spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
     assert spin.value() == 20
-    click_spin_arrow(spin, up=True)
+    click(page.length_up)
     assert spin.value() == 21
-    click_spin_arrow(spin, up=False)
-    click_spin_arrow(spin, up=False)
+    click(page.length_down)
+    click(page.length_down)
     assert spin.value() == 19
+    spin.setValue(spin.minimum())
+    assert not page.length_down.isEnabled() and page.length_up.isEnabled()
+    spin.setValue(spin.maximum())
+    assert page.length_down.isEnabled() and not page.length_up.isEnabled()
     type_into(spin, "4")
     assert spin.value() == 4
     # As typed with a Japanese input method left on.
@@ -376,14 +579,14 @@ def test_session_length_arrows_and_typing(window, ctx):
 @pytest.mark.parametrize("field", ["from_edit", "to_edit"])
 def test_enter_in_range_fields_starts(window, field):
     page = window.start_page
-    click_text(page.mode_buttons[Mode.RANGE])
+    click(page.mode_buttons[Mode.RANGE])
     type_into(page.from_edit, "1")
     type_into(page.to_edit, "10")
     press(getattr(page, field), Qt.Key.Key_Return)
     session = window.study_page.session
     assert window.stack.currentWidget() is window.study_page
     assert session.mode is Mode.RANGE and session.total == 10
-    assert window.study_page.mode_label.text() == "Word range 1-10"
+    assert window.subtitle_label.text() == "Word range 1-10"
 
 
 def test_range_includes_both_ends(window):
@@ -394,7 +597,7 @@ def test_range_includes_both_ends(window):
 
 def test_full_width_digits_in_range(window):
     page = window.start_page
-    click_text(page.mode_buttons[Mode.RANGE])
+    click(page.mode_buttons[Mode.RANGE])
     page.from_edit.setText("\uff11")
     page.to_edit.setText("\u3000\uff11\uff10 ")
     press(page.to_edit, Qt.Key.Key_Return)
@@ -412,7 +615,7 @@ def test_full_width_digits_in_range(window):
 )
 def test_bad_range_shows_an_error(window, start, end, message):
     page = window.start_page
-    click_text(page.mode_buttons[Mode.RANGE])
+    click(page.mode_buttons[Mode.RANGE])
     page.from_edit.setText(start)
     page.to_edit.setText(end)
     press(page.to_edit, Qt.Key.Key_Return)
@@ -423,7 +626,7 @@ def test_bad_range_shows_an_error(window, start, end, message):
 
 def test_escape_closes_an_error(window):
     page = window.start_page
-    click_text(page.mode_buttons[Mode.RANGE])
+    click(page.mode_buttons[Mode.RANGE])
     page.from_edit.setText("9")
     page.to_edit.setText("1")
     click(page.start_button)
@@ -450,7 +653,7 @@ def test_ctrl_w_closes_a_message_and_progress(qapp, window):
     assert window.message is None
     assert window.isVisible()
 
-    click(page.progress_button)
+    click(window.progress_button)
     shortcut(window.progress_dialog, "Ctrl+W")
     assert window.progress_dialog is None
     assert window.isVisible()
@@ -463,10 +666,10 @@ def test_ctrl_w_closes_a_message_and_progress(qapp, window):
 def test_ctrl_q_closes_everything(qapp, window, opened):
     page = window.start_page
     if opened == "progress":
-        click(page.progress_button)
+        click(window.progress_button)
         target = window.progress_dialog
     elif opened == "words":
-        click(page.words_button)
+        click(window.words_button)
         target = window.words_dialog
     else:
         click_text(page.category_boxes[1])
@@ -525,11 +728,14 @@ def test_ime_commit_then_enter_submits(window):
 
     assert session.answers == 1 and session.done == 1
     assert edit.text() == ""
-    assert page.verdict_label.text() == "Correct"
-    assert page.feedback_card.property("state") == "correct"
-    assert page.expected_label.text() == word.display
+    assert page.verdict_label.text() == "Right"
+    assert page.verdict_label.property("state") == "correct"
+    assert page.expected_label.text() == word.japanese
+    assert page.kana_label.text() == word.kana
+    assert page.kana_label.isVisibleTo(page) is (word.kana != word.japanese)
     assert page.previous_label.text() == word.english
     assert page.answer_label.text() == word.kana
+    assert page.side_stack.currentIndex() == 1
     # The next word is asked at once while the last result stays up.
     assert page.prompt_label.text() == session.current.english
     assert page.count_label.text() == "1 / 3"
@@ -545,9 +751,8 @@ def test_submit_button_and_wrong_answer(window):
 
     assert session.mistakes == 1 and session.done == 0
     assert page.verdict_label.text() == "Wrong"
-    assert page.feedback_card.property("state") == "wrong"
-    assert page.expected_label.property("state") == "wrong"
-    assert page.expected_label.text() == word.display
+    assert page.verdict_label.property("state") == "wrong"
+    assert page.expected_label.text() == word.japanese
     assert page.answer_label.text() == "ちがう"
     assert page.count_label.text() == "0 / 3"
     assert page.mistakes_label.text() == "1 mistake"
@@ -574,7 +779,7 @@ def test_blank_answers_are_ignored(window):
     answer(window, "　")
     answer(window, "  ")
     assert page.session.answers == 0
-    assert page.verdict_label.text() == "No answers yet"
+    assert_waiting(page)
 
 
 def test_katakana_counts_for_hiragana(window):
@@ -594,16 +799,247 @@ def test_previous_result_follows_each_answer(window):
     assert page.previous_label.text() == first.english
     answer(window, second.kana)
     assert page.previous_label.text() == second.english
-    assert page.verdict_label.text() == "Correct"
+    assert page.verdict_label.text() == "Right"
 
 
-def test_kana_only_word_shows_one_reading(window, words):
-    word = next(w for w in words if w.japanese == w.kana)
+def text_color(label: QLabel) -> str:
+    label.ensurePolished()
+    return label.palette().color(label.foregroundRole()).name()
+
+
+def card_color(card: QWidget) -> str:
+    """The card's own surface, at its right edge beside the text."""
+    return card.grab().toImage().pixelColor(
+        card.width() - 4, card.height() // 2,
+    ).name()
+
+
+def test_previous_word_card_stays_neutral(window, ticker):
+    page = start_timed(window, 1, 5)
+    theme = window.theme
+    card = page.feedback_card
+    assert card_color(card) == theme.surface
+    answer(window, page.session.current.kana)
+    answer(window, "ちがう")
+    typed, sizes = {}, {}
+    for state in ("wrong", "late", "correct"):
+        if state == "late":
+            run_out(page, ticker, 10)
+        elif state == "correct":
+            answer(window, page.session.current.kana)
+        assert page.verdict_label.property("state") == state
+        assert page.verdict_label.isVisible()
+        # The chip carries the verdict; the card keeps its plain surface.
+        assert card_color(card) == theme.surface, state
+        typed[state] = text_color(page.answer_label)
+        sizes[state] = page.expected_label.font().pointSizeF()
+    # What was typed takes the wrong color after a wrong answer, and the
+    # muted one for the placeholder a late answer shows.
+    assert typed["wrong"] == theme.wrong
+    assert typed["late"] == theme.muted
+    assert typed["correct"] == theme.text
+    chip = page.verdict_label
+    chip.ensurePolished()
+    assert chip.palette().color(chip.foregroundRole()).name() == theme.right
+    # The asked word is drawn large after every answer, as in GTK.
+    assert set(sizes.values()) == {ui_qt.TYPE_SCALE["jp-display"][0]}
+    assert sizes["correct"] > ui_qt.TYPE_SCALE["previous"][0]
+
+
+def test_study_shows_no_past_words_outside_the_previous_word(window):
+    start_range(window, 1, 6)
+    page = window.study_page
+    first = page.session.current
+    answer(window, first.kana)
+    missed = page.session.current
+    answer(window, "ちがう")
+    previous = page.session.current
+    answer(window, previous.kana)
+    assert page.session.mistakes == 1
+    assert page.expected_label.text() == previous.japanese
+    for label in page.findChildren(QLabel):
+        if page.feedback_card.isAncestorOf(label):
+            continue
+        for word in (first, missed, previous):
+            for text in (word.japanese, word.kana, word.english):
+                assert text not in label.text()
+
+
+def bubble_states(page: ui_qt.StudyPage) -> list[str | None]:
+    return [bubble.property("state") or None for bubble in page.bubbles]
+
+
+@pytest.mark.parametrize("dark_mode", [False, True])
+def test_session_tally_follows_each_answer(
+    window, ticker, dark_mode, monkeypatch,
+):
+    monkeypatch.setattr(ui_qt, "system_dark", lambda: dark_mode)
+    window.apply_theme()
+    page = start_timed(window, 1, 10)
+    session = page.session
+    theme = window.theme
+    counts = page.session_counts
+    assert [counts[key].text() for key in ("right", "missed", "late")] == [
+        "0", "0", "0",
+    ]
+    assert page.words_left.text() == "10 left"
+    assert bubble_states(page) == [None] * 10
+
+    first = session.current
+    answer(window, first.kana)
+    second = session.current
+    answer(window, "ちがう")
+    third = session.current
+    run_out(page, ticker, 10)
+    assert [counts[key].text() for key in ("right", "missed", "late")] == [
+        "1", "1", "1",
+    ]
+    for key, state in (("right", "correct"), ("missed", "wrong")):
+        assert text_color(counts[key]) == theme.state_color(state)
+    assert text_color(counts["late"]) == theme.late
+    assert page.words_left.text() == "9 left"
+    assert bubble_states(page) == ["correct"] + [None] * 9
+
+    done = [first.id]
+    while not {second.id, third.id} <= set(done):
+        word = session.current
+        answer(window, word.kana)
+        done.append(word.id)
+        assert bubble_states(page) == labels.session_slots(page.results, 10)
+    missed = {second.id: "wrong", third.id: "late"}
+    states = [missed.get(key, "correct") for key in done]
+    assert bubble_states(page) == states + [None] * (10 - len(done))
+    image = page.map_holder.grab().toImage()
+    for bubble, state in zip(page.bubbles, bubble_states(page), strict=True):
+        color = theme.state_color(state) if state else theme.slot
+        assert bubble.size() == QSize(22, 22)
+        assert image.pixelColor(bubble.pos() + QPoint(11, 11)).name() == color
+        assert image.pixelColor(bubble.pos()).name() != color
+    answer_all(window)
+    assert bubble_states(page) == labels.session_slots(page.results, 10)
+    assert page.words_left.text() == "0 left"
+
+
+def test_a_long_session_shares_bubbles_between_words(qapp, window):
+    start_range(window, 1, 200)
+    page = window.study_page
+    qapp.processEvents()
+    bubbles = list(page.bubbles)
+    assert len(bubbles) == labels.MAX_SLOTS
+    for index, bubble in enumerate(bubbles):
+        assert page.session_map.getItemPosition(index)[:2] == divmod(index, 10)
+        assert bubble.size() == QSize(22, 22)
+        if index >= 10:
+            assert bubble.y() - bubbles[index - 10].y() == 32
+    for _ in range(200 // labels.MAX_SLOTS):
+        answer(window, page.session.current.kana)
+        assert bubble_states(page) == labels.session_slots(page.results, 200)
+    assert page.bubbles == bubbles
+    assert bubble_states(page) == ["correct"] + [None] * (labels.MAX_SLOTS - 1)
+
+
+@pytest.mark.parametrize("size", [(1200, 760), (1000, 640), (620, 960)])
+def test_previous_word_and_session_keep_their_height(qapp, window, size, words):
+    window.resize(*size)
+    breakfast = next(word.id for word in words if word.japanese == "朝ご飯")
+    start_range(window, breakfast, breakfast + 1)
+    page = window.study_page
+    qapp.processEvents()
+    band = page.band.geometry()
+    assert band.height() > 0
+    length = labels.MAX_ANSWER_LENGTH
+    for text in ("あ" * length, "い" * length, "x"):
+        word = page.session.current
+        answer(window, text)
+        assert page.also_label.isVisible() == (word.id == breakfast)
+        if word.id == breakfast and len(text) == length:
+            page.answer_label.grab()
+            assert page.answer_label.toolTip() == text
+        assert page.band.geometry() == band
+        assert page.feedback_card.height() == page.session_card.height() == 234
+        assert page.scroller.verticalScrollBar().maximum() == 0
+        assert page.scroller.horizontalScrollBar().maximum() == 0
+
+
+def test_long_spelling_wraps_without_moving_the_band(qapp, window, words):
+    rank = next(word.id for word in words if word.japanese == "コンピューター")
+    window.resize(840, 760)
+    start_range(window, rank, rank)
+    qapp.processEvents()
+    page = window.study_page
+    height = page.feedback_card.height()
+    answer(window, "ちがう")
+    spelling = page.expected_label
+    assert spelling.text() == "コンピューター"
+    needed = spelling.heightForWidth(spelling.width())
+    assert spelling.height() >= needed > spelling.fontMetrics().height() + 1
+    assert page.feedback_card.height() == height
+
+
+def test_spelling_and_reading_fit_beside_their_captions(qapp, window, words):
+    rank = next(word.id for word in words if word.japanese == "目覚まし時計")
+    window.resize(576, 1100)
+    start_range(window, rank, rank)
+    answer(window, "ちがう")
+    qapp.processEvents()
+    page = window.study_page
+    for label in (page.expected_label, page.kana_label):
+        assert label.isVisible()
+        assert label.height() >= label.heightForWidth(label.width())
+
+
+def test_study_band_stacks_in_a_narrow_window(qapp, window):
+    start_range(window, 1, 3)
+    page = window.study_page
+    feedback = page.feedback_card
+    tally = page.session_card
+    window.resize(1000, 640)
+    qapp.processEvents()
+    # The previous word, the wider, beside this session's tally.
+    assert feedback.y() == tally.y()
+    assert feedback.x() < tally.x() and feedback.width() > tally.width()
+    window.resize(600, 640)
+    qapp.processEvents()
+    assert page.band.direction() == QBoxLayout.Direction.TopToBottom
+    assert tally.y() > feedback.y() and tally.x() == feedback.x()
+    window.resize(1000, 640)
+    qapp.processEvents()
+    assert page.band.direction() == QBoxLayout.Direction.LeftToRight
+    assert page.answer_edit.hasFocus()
+
+
+@pytest.mark.parametrize(
+    ("spelling", "caption"), [("それ", "Hiragana"), ("テレビ", "Katakana")],
+)
+def test_kana_only_word_shows_one_reading(window, words, spelling, caption):
+    word = next(w for w in words if w.japanese == spelling)
     start_range(window, word.id, word.id)
     answer(window, "ちがう")
-    label = window.study_page.expected_label.text()
-    assert label == word.kana
-    assert "[" not in label
+    page = window.study_page
+    assert page.expected_label.text() == spelling
+    assert page.feedback_captions["expected"].text() == caption
+    assert page.feedback_captions["expected"].isVisible()
+    assert not page.kana_label.isVisible()
+    assert not page.feedback_captions["kana"].isVisible()
+    assert not page.feedback_captions["also"].isVisible()
+
+
+def test_feedback_labels_each_value(window, words):
+    rank = next(word.id for word in words if word.japanese == "朝ご飯")
+    start_range(window, rank, rank)
+    answer(window, "ちがう")
+    page = window.study_page
+    assert {
+        key: caption.text() for key, caption in page.feedback_captions.items()
+        if caption.isVisible()
+    } == {
+        "prompt": "English", "expected": "Kanji", "kana": "Hiragana",
+        "answer": "Your answer", "also": "Also right",
+    }
+    assert page.also_label.text() == "朝食 [ちょうしょく]"
+    assert page.expected_label.font().pointSizeF() == 33
+    for key in ("prompt", "kana", "answer", "also"):
+        assert page.feedback_values[key].font().pointSizeF() == 14
 
 
 def test_shared_prompt_lists_the_other_word(window, words):
@@ -613,8 +1049,8 @@ def test_shared_prompt_lists_the_other_word(window, words):
     start_range(window, asked.id, asked.id)
     answer(window, asked.kana)
     page = window.study_page
-    assert page.verdict_label.text() == "Correct"
-    assert page.expected_label.text() == asked.display
+    assert page.verdict_label.text() == "Right"
+    assert page.expected_label.text() == asked.japanese
     assert page.also_label.isVisibleTo(page)
     assert page.feedback_captions["also"].isVisibleTo(page)
     assert page.also_label.text() == other.display
@@ -626,15 +1062,20 @@ def test_other_word_for_a_shared_prompt_hides_the_asked_one(window):
     start_range(window, 721, 721)
     answer(window, "だれ")
     page = window.study_page
-    assert page.verdict_label.text() == (
+    assert page.verdict_label.text() == "Comes back"
+    assert page.note_label.isVisibleTo(page)
+    assert page.note_label.text() == (
         "Right, that is 誰. Another word fits too and comes back."
     )
-    for widget in (page.verdict_label, page.feedback_card):
-        assert widget.property("state") == "again"
-    for key in ("expected", "also"):
-        assert not page.feedback_values[key].isVisibleTo(page)
+    assert page.verdict_label.property("state") == "again"
+    # In the accent, as its dot on the results page.
+    assert text_color(page.verdict_label) == window.theme.accent
+    for widget in (page.expected_label, page.kana_label, page.also_label):
+        assert not widget.isVisibleTo(page)
+    for key in ("expected", "kana", "also"):
         assert not page.feedback_captions[key].isVisibleTo(page)
     assert "どなた" not in page.expected_label.text()
+    assert "どなた" not in page.kana_label.text()
     assert page.previous_label.text() == "who"
     assert page.answer_label.text() == "だれ"
     assert window.stack.currentWidget() is page
@@ -645,6 +1086,9 @@ def test_other_word_for_a_shared_prompt_hides_the_asked_one(window):
     assert page.verdict_label.text() == "Wrong"
     assert page.expected_label.isVisibleTo(page)
     assert page.expected_label.text() == "どなた"
+    assert not page.note_label.isVisibleTo(page)
+    # A kana-only word shows no reading under itself.
+    assert not page.kana_label.isVisibleTo(page)
 
 
 def test_stop_saves_and_shows_results(window, ctx):
@@ -664,6 +1108,9 @@ def test_stop_saves_and_shows_results(window, ctx):
     )
     assert len(ctx.history()) == 1
     assert results.hasFocus()
+    # Nothing on the results page opens as a window of its own.
+    shown = [w for w in QApplication.topLevelWidgets() if w.isVisible()]
+    assert shown == [window] and window.isActiveWindow()
 
 
 def test_enter_presses_only_what_has_the_focus(window):
@@ -694,7 +1141,7 @@ def test_enter_after_closing_progress_starts_a_session(window, close):
     # The focus went back to the Progress button, where Enter opened
     # Progress again.
     page = window.start_page
-    click(page.progress_button)
+    click(window.progress_button)
     dialog = window.progress_dialog
     if close == "escape":
         press(dialog, Qt.Key.Key_Escape)
@@ -713,13 +1160,21 @@ def test_enter_after_closing_progress_on_the_results_page(window):
     start_range(window, 1, 1)
     answer_all(window)
     results = window.results_page
-    click(results.progress_button)
+    click(window.progress_button)
     press(window.progress_dialog, Qt.Key.Key_Escape)
     assert window.progress_dialog is None
     assert window.focusWidget() is results
     press(window.focusWidget(), Qt.Key.Key_Return)
     assert window.stack.currentWidget() is results
     assert window.progress_dialog is None
+
+
+@pytest.mark.parametrize("name", ["words", "progress"])
+def test_enter_opens_a_focused_words_or_progress(window, name):
+    button = getattr(window, f"{name}_button")
+    button.setFocus()
+    press(button, Qt.Key.Key_Return)
+    assert getattr(window, f"{name}_dialog") is not None
 
 
 def test_start_page_choices_are_kept_on_close(window, ctx):
@@ -735,7 +1190,7 @@ def test_start_page_choices_are_kept_on_close(window, ctx):
 
 def test_a_bad_range_on_close_keeps_the_saved_one(window, ctx):
     page = window.start_page
-    click_text(page.mode_buttons[Mode.RANGE])
+    click(page.mode_buttons[Mode.RANGE])
     type_into(page.from_edit, "abc")
     window.close()
     saved = Settings.from_dict(ctx.store.load_settings())
@@ -794,7 +1249,230 @@ def test_finish_then_continue_keeps_the_form(window, ctx):
 
     click(page.start_button)
     assert window.study_page.session.total == 3
-    assert window.study_page.verdict_label.text() == "No answers yet"
+    assert_waiting(window.study_page)
+
+
+def missed_lines(results: ui_qt.ResultsPage) -> list[list[str]]:
+    lines = []
+    for index in range(results.missed_rows.count()):
+        row = results.missed_rows.itemAt(index).widget()
+        cells = [row] if isinstance(row, QLabel) else row.findChildren(QLabel)
+        lines.append([label.text() for label in cells])
+    return lines
+
+
+def word_pills(results: ui_qt.ResultsPage) -> list[tuple[list[str], str]]:
+    pills = []
+    for index in range(results.pills.count()):
+        pill = results.pills.itemAt(index).widget()
+        lines = sorted(pill.findChildren(QLabel), key=lambda label: label.y())
+        pills.append((
+            [label.text() for label in lines],
+            pill.findChild(QFrame).property("state"),
+        ))
+    return pills
+
+
+def test_results_list_missed_words_and_every_word(window, ticker):
+    page = start_timed(window, 1, 3)
+    session = page.session
+    first = session.current
+    answer(window, "ちがう")
+    second = session.current
+    assert second != first
+    run_out(page, ticker, 10)
+    answer_all(window)
+    results = window.results_page
+    assert window.stack.currentWidget() is results
+    assert missed_lines(results) == [
+        [first.display, first.english, labels.missed_count_text(1, 0)],
+        [second.display, second.english, labels.missed_count_text(0, 1)],
+    ]
+    counts = [
+        results.missed_rows.itemAt(index).widget().findChildren(QLabel)[2]
+        for index in range(2)
+    ]
+    assert [text_color(label) for label in counts] == [
+        window.theme.wrong, window.theme.late,
+    ]
+    pills = word_pills(results)
+    assert pills[:2] == [
+        ([first.kana, first.japanese], "wrong"),
+        ([second.kana, second.japanese], "late"),
+    ]
+    assert len(pills) == 3 and pills[2][1] == "correct"
+    pill = results.pills.itemAt(0).widget()
+    reading, word = pill.findChildren(QLabel)
+    assert reading.y() + reading.height() <= word.y()
+    assert reading.font().pointSizeF() < word.font().pointSizeF()
+    # 3 right of 5 answers: neither a good nor a low score, so no color.
+    percent = results.values["percent"]
+    assert percent.text() == "60%" and percent.property("state") == ""
+    assert text_color(percent) == window.theme.text
+    assert results.score_bar.value() == 60
+    assert results.mode_label.text() == "Word range 1-3"
+    assert not window.subtitle_label.text()
+
+
+@pytest.mark.parametrize("spelling", ["それ", "テレビ"])
+def test_kana_only_pill_has_no_second_reading(window, words, spelling):
+    rank = next(word.id for word in words if word.japanese == spelling)
+    start_range(window, rank, rank)
+    answer(window, spelling)
+    assert word_pills(window.results_page) == [([spelling], "correct")]
+
+
+@pytest.mark.parametrize(
+    ("size", "length", "misses"),
+    [
+        ((1200, 760), 20, 12),
+        ((1000, 640), MAX_LENGTH, MAX_LENGTH),
+        ((620, 960), MAX_LENGTH, MAX_LENGTH),
+    ],
+)
+def test_long_results_keep_every_word_and_continue_in_reach(
+    qapp, window, size, length, misses,
+):
+    window.resize(*size)
+    start_range(window, 1, length)
+    study = window.study_page
+    asked = []
+    while (word := study.session.current) is not None:
+        text = word.kana
+        if word not in asked:
+            asked.append(word)
+            if len(asked) <= misses:
+                text = "ちがう"
+        study.answer_edit.setText(text)
+        study.submit()
+    results = window.results_page
+    assert window.stack.currentWidget() is results
+    qapp.processEvents()
+    assert len(asked) == length
+    assert missed_lines(results) == [
+        [word.display, word.english, "1 miss"] for word in asked[:misses]
+    ]
+    assert word_pills(results) == [
+        (
+            [word.japanese] if word.kana == word.japanese
+            else [word.kana, word.japanese],
+            "wrong" if index < misses else "correct",
+        )
+        for index, word in enumerate(asked)
+    ]
+    if length == MAX_LENGTH:
+        assert results.values["percent"].property("state") == "late"
+
+    button = results.continue_button
+    pos = button.mapTo(results, QPoint())
+    assert 0 <= pos.y() <= results.height() - button.height()
+    assert results.scroller.verticalScrollBar().maximum() == 0
+    assert results.hasFocus()
+    for _ in range(4):
+        press(window.focusWidget(), Qt.Key.Key_Tab)
+        if button.hasFocus():
+            break
+    assert button.hasFocus()
+    for area, layout in (
+        (results.missed_scroller, results.missed_rows),
+        (results.session_scroller, results.pills),
+    ):
+        bar = area.verticalScrollBar()
+        assert bar.value() == 0
+        if length == MAX_LENGTH:
+            assert bar.maximum() > 0
+            wheel(area.viewport(), 2)
+            assert bar.value() > 0
+            bar.setValue(0)
+            assert area.focusPolicy() & Qt.FocusPolicy.TabFocus
+            area.setFocus()
+            press(area, Qt.Key.Key_PageDown)
+            assert bar.value() > 0
+        bar.setValue(bar.maximum())
+        qapp.processEvents()
+        last = layout.itemAt(layout.count() - 1).widget()
+        point = last.mapTo(area.viewport(), QPoint())
+        assert 0 <= point.y() <= area.viewport().height() - last.height()
+        assert area.horizontalScrollBar().maximum() == 0
+        assert button.mapTo(results, QPoint()) == pos
+
+    results.show_summary(
+        study.session.summary, study.results, results.mode_label.text(),
+    )
+    qapp.processEvents()
+    assert results.missed_scroller.verticalScrollBar().value() == 0
+    assert results.session_scroller.verticalScrollBar().value() == 0
+    click(button)
+    assert window.stack.currentWidget() is window.start_page
+
+
+def test_short_results_fit_without_taking_focus(qapp, window, real_fonts):
+    window.resize(1200, 760)
+    start_range(window, 1, 3)
+    answer(window, "ちがう")
+    answer_all(window)
+    results = window.results_page
+    qapp.processEvents()
+    for area in (
+        results.score_scroller, results.missed_scroller,
+        results.session_scroller,
+    ):
+        assert area.verticalScrollBar().maximum() == 0
+        assert area.focusPolicy() == Qt.FocusPolicy.NoFocus
+    row = results.missed_rows.itemAt(0).widget()
+    assert results.missed_scroller.viewport().height() == row.height()
+    assert row.height() == row.heightForWidth(row.width())
+    for tile in results.tiles.values():
+        assert results.side.isAncestorOf(tile)
+        if tile.isVisible():
+            assert card_color(tile) == window.theme.raised
+    tiles = results.tiles
+    assert tiles["words"].y() == tiles["first_try"].y()
+    assert tiles["answers"].y() == tiles["mistakes"].y()
+    assert tiles["words"].y() < tiles["answers"].y()
+    assert tiles["words"].x() == tiles["answers"].x()
+
+
+def test_results_after_a_clean_session(window):
+    start_range(window, 1, 2)
+    answer_all(window)
+    results = window.results_page
+    assert missed_lines(results) == [[labels.NOTHING_MISSED]]
+    assert [state for _, state in word_pills(results)] == ["correct"] * 2
+    percent = results.values["percent"]
+    assert percent.property("state") == "correct"
+    assert text_color(percent) == window.theme.right
+    assert results.names["percent"].text() == labels.PERCENT_CAPTION
+    # A finished session that saved needs no sentence; the score says it.
+    assert not results.subtitle_label.isVisibleTo(results)
+
+
+def test_flow_layout_wraps_onto_new_lines(qapp):
+    holder = QWidget()
+    flow = ui_qt.FlowLayout(8)
+    holder.setLayout(flow)
+    items = []
+    for _ in range(7):
+        item = QFrame()
+        item.setFixedSize(60, 20)
+        flow.addWidget(item)
+        items.append(item)
+    holder.show()
+    # Three to a line: 3 * 60 + 2 * 8.
+    assert flow.hasHeightForWidth()
+    assert flow.heightForWidth(196) == 3 * 20 + 2 * 8
+    holder.resize(196, flow.heightForWidth(196))
+    qapp.processEvents()
+    assert [item.y() for item in items] == [0, 0, 0, 28, 28, 28, 56]
+    assert [item.x() for item in items[:4]] == [0, 68, 136, 0]
+    # A pixel less leaves room for two.
+    assert flow.heightForWidth(195) == 4 * 20 + 3 * 8
+    holder.resize(400, 100)
+    qapp.processEvents()
+    assert {item.y() for item in items} == {0, 28}
+    # Never narrower than its widest item.
+    assert flow.minimumSize().width() == 60
+    holder.deleteLater()
 
 
 def test_save_failure_while_studying(
@@ -835,12 +1513,17 @@ def test_failed_history_row_still_shows_the_results(
         raise StoreError("disk full")
 
     monkeypatch.setattr(ctx.store, "add_session", broken)
-    answer(window, window.study_page.session.current.kana)
+    word = window.study_page.session.current
+    answer(window, word.kana)
     assert "disk full" in message_text(window)
-    assert window.stack.currentWidget() is window.results_page
+    results = window.results_page
+    assert window.stack.currentWidget() is results
     assert "could not be added to your history" in (
-        window.results_page.subtitle_label.text()
+        results.subtitle_label.text()
     )
+    # The answer that ended the session counted, so it is listed.
+    assert word_pills(results) == [([word.kana, word.japanese], "correct")]
+    assert window.study_page.verdict_label.property("state") == "correct"
     click_ok(window)
 
 
@@ -856,7 +1539,7 @@ def finish_one_session(window: ui_qt.MainWindow) -> None:
 
 
 def test_progress_on_an_empty_history(qapp, window):
-    click(window.start_page.progress_button)
+    click(window.progress_button)
     dialog = window.progress_dialog
     assert dialog.isVisible()
     assert dialog.canvas is None and dialog.table is None
@@ -869,7 +1552,7 @@ def test_progress_on_an_empty_history(qapp, window):
 
 def test_progress_leaves_the_window_free(qapp, window):
     # A modal Progress made Qt ignore closing the main window.
-    click(window.start_page.progress_button)
+    click(window.progress_button)
     dialog = window.progress_dialog
     assert not dialog.isModal()
     window.close()
@@ -881,7 +1564,7 @@ def test_progress_leaves_the_window_free(qapp, window):
 def test_progress_after_the_first_session(qapp, window):
     start_range(window, 1, 2)
     answer_all(window)
-    click(window.results_page.progress_button)
+    click(window.progress_button)
 
     dialog = window.progress_dialog
     table = dialog.table
@@ -899,12 +1582,63 @@ def test_progress_after_the_first_session(qapp, window):
 
     click(dialog.close_button)
     assert window.progress_dialog is None
-    click(window.results_page.progress_button)
+    click(window.progress_button)
     assert window.progress_dialog.isVisible()
 
 
+def test_progress_shows_tiles_chart_and_history(qapp, demo_window):
+    click(demo_window.progress_button)
+    dialog = demo_window.progress_dialog
+    assert list(dialog.stats.tiles) == list(labels.PROGRESS_STATS)
+    # Smaller numbers than on the start page, which leaves the chart room.
+    number = dialog.stats.tiles["studied"].value_label
+    start_number = demo_window.start_page.stats["studied"].value_label
+    assert number.font().pointSizeF() < start_number.font().pointSizeF()
+    canvas, table = dialog.canvas, dialog.table
+    chart_card, history_card = canvas.parentWidget(), table.parentWidget()
+    for card in (chart_card, history_card):
+        assert card.property("role") == "card"
+    eyebrows = [label.text() for label in chart_card.findChildren(QLabel)]
+    assert eyebrows == [labels.CHART_TITLE.upper()]
+    # The chart across the full width, the history under it.
+    assert chart_card.width() == history_card.width()
+    assert chart_card.y() < history_card.y()
+    assert table.columnCount() == len(labels.HISTORY_COLUMNS) == 6
+    assert not table.showGrid()
+    look = demo_window.theme
+    figure = canvas.figure
+    assert to_hex(figure.get_facecolor()) == look.surface
+    # The card names the chart, so the axes keep no title of their own.
+    assert all(not axes.get_title(loc="left") for axes in figure.axes)
+
+
+def test_chart_gets_a_font_that_is_installed(
+    qapp, demo_window, monkeypatch, real_fonts,
+):
+    # The first family asked for is missing, as Segoe UI Variable is on
+    # Windows 10.
+    missing = QFont(qapp.font())
+    missing.setFamilies(["No Such Sans", *qapp.font().families()])
+    monkeypatch.setattr(ui_qt, "_interface_font", missing)
+    original = qapp.font()
+    qapp.setFont(missing)
+    fonts = []
+    build_chart = demo_window.ctx.build_chart
+
+    def spy(**kwargs):
+        fonts.append(kwargs["font"])
+        return build_chart(**kwargs)
+
+    monkeypatch.setattr(demo_window.ctx, "build_chart", spy)
+    try:
+        click(demo_window.progress_button)
+    finally:
+        qapp.setFont(original)
+    assert fonts and fonts[0] in QFontDatabase.families()
+
+
 def test_progress_lists_newest_first(demo_window, demo_ctx):
-    click(demo_window.start_page.progress_button)
+    click(demo_window.progress_button)
     table = demo_window.progress_dialog.table
     history = demo_ctx.history()
     assert table.rowCount() == len(history) > 10
@@ -920,7 +1654,7 @@ def test_progress_opens_once(demo_window):
 
 
 def test_open_progress_counts_follow_each_answer(qapp, window):
-    click(window.start_page.progress_button)
+    click(window.progress_button)
     tiles = window.progress_dialog.stats.tiles
     assert tiles["studied"].value_label.text() == "0"
     start_range(window, 1, 2)
@@ -929,7 +1663,7 @@ def test_open_progress_counts_follow_each_answer(qapp, window):
 
 
 def test_open_progress_follows_new_sessions(qapp, window, ctx):
-    click(window.start_page.progress_button)
+    click(window.progress_button)
     dialog = window.progress_dialog
     assert dialog.table is None
     finish_one_session(window)
@@ -939,7 +1673,7 @@ def test_open_progress_follows_new_sessions(qapp, window, ctx):
     assert dialog.empty_label is None
     click(window.results_page.continue_button)
     finish_one_session(window)
-    click(window.results_page.progress_button)
+    click(window.progress_button)
     assert window.progress_dialog is dialog
     assert dialog.table.rowCount() == len(ctx.history()) == 2
 
@@ -950,7 +1684,7 @@ def test_open_progress_follows_new_sessions(qapp, window, ctx):
 
 
 def open_words(window: ui_qt.MainWindow) -> ui_qt.WordsDialog:
-    click(window.start_page.words_button)
+    click(window.words_button)
     dialog = window.words_dialog
     assert dialog is not None and dialog.isVisible()
     return dialog
@@ -978,6 +1712,21 @@ def pick(box: QComboBox, text: str) -> None:
     QApplication.processEvents()
 
 
+def show(dialog: ui_qt.WordsDialog, text: str) -> None:
+    """Click the Show strip's segment named `text`."""
+    buttons = [
+        button for button in dialog.show_buttons.values()
+        if button.text() == text
+    ]
+    assert len(buttons) == 1, text
+    click(buttons[0])
+
+
+def shown_choice(dialog: ui_qt.WordsDialog) -> str:
+    """The Show segment that is checked."""
+    return dialog.show_buttons[dialog.show_strip.checked].text()
+
+
 def search(dialog: ui_qt.WordsDialog, text: str) -> None:
     """Replace the search text, committed the way an input method does."""
     edit = dialog.search_edit
@@ -994,29 +1743,40 @@ def click_header(table: QTableView, title: str) -> None:
     click(header.viewport(), QPoint(left + width // 2, header.height() // 2))
 
 
-def test_words_button_on_both_pages(window):
-    button = window.start_page.words_button
+def test_words_and_progress_buttons_on_every_page(window):
+    button = window.words_button
     assert button.text() == "Words"
     assert button.toolTip() == labels.WORDS_TOOLTIP
+    assert window.progress_button.text() == "Progress"
+    # One pair, in the window's top row, as in the GTK header bar.
+    for page in (window.start_page, window.study_page, window.results_page):
+        assert not page.isAncestorOf(button)
+        assert not page.isAncestorOf(window.progress_button)
     dialog = open_words(window)
     assert dialog.windowTitle() == "Words"
     click(dialog.close_button)
     assert window.words_dialog is None
-    finish_one_session(window)
-    click(window.results_page.words_button)
+    start_range(window, 1, 1)
+    assert button.isVisible() and window.progress_button.isVisible()
+    # The running session is named between them.
+    assert window.subtitle_label.text() == "Word range 1-1"
+    answer_all(window)
+    assert window.stack.currentWidget() is window.results_page
+    assert window.subtitle_label.text() == ""
+    click(window.words_button)
     assert window.words_dialog.isVisible()
 
 
 def test_words_opens_once(demo_window):
     first = open_words(demo_window)
-    click(demo_window.start_page.words_button)
+    click(demo_window.words_button)
     demo_window.open_words()
     assert demo_window.words_dialog is first
 
 
 def test_words_open_on_studied_words_by_rank(demo_window, demo_ctx):
     dialog = open_words(demo_window)
-    assert dialog.show_box.currentText() == "Studied"
+    assert shown_choice(dialog) == "Studied"
     assert dialog.group_box.currentText() == "All"
     assert dialog.search_edit.hasFocus()
     studied = [
@@ -1039,7 +1799,7 @@ def test_words_before_anything_is_studied(window):
     assert dialog.empty_label.text() == "No studied words yet"
     assert dialog.empty_hint.text() == "Pick All to see the whole list."
     assert dialog.count_label.text() == "0 of 999 words"
-    pick(dialog.show_box, "All")
+    show(dialog, "All")
     assert dialog.table.isVisible()
     assert dialog.count_label.text() == "999 of 999 words"
     assert shown_row(dialog, 0) == {
@@ -1049,9 +1809,61 @@ def test_words_before_anything_is_studied(window):
     }
 
 
+def ends_on_a_column(dialog: ui_qt.WordsDialog) -> bool:
+    """Whether the table's view ends where a column does."""
+    header = dialog.table.horizontalHeader()
+    page = dialog.table.viewport().width()
+    return any(
+        header.sectionPosition(column) + header.sectionSize(column) == page
+        for column in range(COLUMN["English"], len(COLUMN))
+    )
+
+
+def test_words_columns_fit_as_in_gtk(qapp, demo_window, real_fonts):
+    dialog = open_words(demo_window)
+    # GTK's default size: the window's, less the margins around a dialog.
+    dialog.resize(ui_qt.WINDOW_SIZE - ui_qt.DIALOG_MARGINS)
+    qapp.processEvents()
+    header = dialog.table.horizontalHeader()
+    # Word and Kana in the larger Japanese font, narrower than their
+    # longest text, which a tooltip gives in full.
+    font = dialog.proxy.index(0, COLUMN["Word"]).data(Qt.ItemDataRole.FontRole)
+    assert font.pointSizeF() == ui_qt.TYPE_SCALE["jp-cell"][0]
+    metrics = QFontMetrics(font)
+    for title in ("Word", "Kana"):
+        texts = [cells[COLUMN[title]] for cells in dialog.model.cells]
+        longest = max(map(metrics.horizontalAdvance, texts))
+        assert header.sectionSize(COLUMN[title]) < longest
+        cell = dialog.proxy.index(0, COLUMN[title])
+        assert cell.data(Qt.ItemDataRole.ToolTipRole) == cell.data()
+    # The same eight columns as GTK at the default size, English taking
+    # what they leave.
+    gap = COLUMN["Gap"]
+    page = dialog.table.viewport().width()
+    assert header.sectionPosition(gap) + header.sectionSize(gap) == page
+    assert header.sectionSize(COLUMN["English"]) >= ui_qt.ENGLISH_MIN_WIDTH
+    # Fitted again on a resize.
+    english = header.sectionSize(COLUMN["English"])
+    dialog.resize(dialog.width() - 60, dialog.height())
+    qapp.processEvents()
+    assert header.sectionSize(COLUMN["English"]) != english
+    assert ends_on_a_column(dialog)
+
+
+def test_words_group_box_is_as_wide_as_its_choice(demo_window):
+    box = open_words(demo_window).group_box
+    narrow = box.width()
+    pick(box, "Intermediate")
+    QApplication.processEvents()
+    assert box.width() > narrow
+    pick(box, "All")
+    QApplication.processEvents()
+    assert box.width() == narrow
+
+
 def test_words_search(window, words):
     dialog = open_words(window)
-    pick(dialog.show_box, "All")
+    show(dialog, "All")
     type_into(dialog.search_edit, "42")
     assert shown(dialog, "#") == ["42"]
     search(dialog, "４２")
@@ -1086,12 +1898,16 @@ def test_words_show_follows_the_progress_tiles(demo_window, demo_ctx):
         "New": 999 - overview.studied,
         "All": 999,
     }
-    assert [dialog.show_box.itemText(i) for i in range(6)] == list(counts)
+    buttons = dialog.show_buttons
+    assert [button.text() for button in buttons.values()] == list(counts)
+    assert dialog.show_strip.group.exclusive()
     for name, count in counts.items():
-        pick(dialog.show_box, name)
+        show(dialog, name)
         assert len(shown(dialog, "#")) == count > 0, name
         assert dialog.count_label.text() == f"{count} of 999 words"
-    pick(dialog.show_box, "Due")
+        assert shown_choice(dialog) == name
+        assert sum(button.isChecked() for button in buttons.values()) == 1
+    show(dialog, "Due")
     assert set(shown(dialog, "Status")) == {"Due"}
     assert all(
         text == "today" or text.endswith("overdue")
@@ -1099,9 +1915,24 @@ def test_words_show_follows_the_progress_tiles(demo_window, demo_ctx):
     )
 
 
+def test_words_filters_stack_in_a_narrow_dialog(qapp, demo_window, real_fonts):
+    dialog = open_words(demo_window)
+    dialog.resize(900, 560)
+    qapp.processEvents()
+    search, strip = dialog.search_edit, dialog.show_strip
+    assert search.y() == strip.y() and search.x() < strip.x()
+    dialog.resize(560, 560)
+    qapp.processEvents()
+    assert strip.y() > search.y()
+    assert strip.width() <= dialog.width()
+    # The status column draws chips, not plain text.
+    delegate = dialog.table.itemDelegateForColumn(COLUMN["Status"])
+    assert isinstance(delegate, ui_qt.StatusChipDelegate)
+
+
 def test_words_group_filter(window, words):
     dialog = open_words(window)
-    pick(dialog.show_box, "All")
+    show(dialog, "All")
     groups = [dialog.group_box.itemText(i) for i in range(6)]
     assert groups == [
         "All", "Beginner", "Elementary", "Intermediate", "Advanced", "Expert",
@@ -1115,14 +1946,14 @@ def test_words_group_filter(window, words):
         str(word.id) for word in words
         if word.category == 5 and "見" in word.japanese
     ]
-    pick(dialog.show_box, "Mastered")
+    show(dialog, "Mastered")
     assert dialog.empty_label.text() == "No matching words"
     assert dialog.empty_hint.text() == "Pick All to see the whole list."
 
 
 def test_words_sort_numbers_as_numbers(demo_window):
     dialog = open_words(demo_window)
-    pick(dialog.show_box, "All")
+    show(dialog, "All")
     table = dialog.table
     header = table.horizontalHeader()
     click_header(table, "#")
@@ -1158,9 +1989,9 @@ def test_words_sort_numbers_as_numbers(demo_window):
 
 def test_words_follow_each_answer(window):
     dialog = open_words(window)
-    pick(dialog.show_box, "All")
+    show(dialog, "All")
     click_header(dialog.table, "#")
-    pick(dialog.show_box, "Studied")
+    show(dialog, "Studied")
     pick(dialog.group_box, "Beginner")
     # In the English of both words asked, これ and それ.
     type_into(dialog.search_edit, "th")
@@ -1188,7 +2019,7 @@ def test_words_follow_each_answer(window):
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
     assert dialog.search_edit.text() == "th"
     assert dialog.group_box.currentText() == "Beginner"
-    assert dialog.show_box.currentText() == "Studied"
+    assert shown_choice(dialog) == "Studied"
 
 
 def test_words_follow_the_day(window, ctx, clock):
@@ -1198,7 +2029,7 @@ def test_words_follow_the_day(window, ctx, clock):
     ))
     dialog = open_words(window)
     assert shown_row(dialog, 0)["Next review"] == "tomorrow"
-    pick(dialog.show_box, "Due")
+    show(dialog, "Due")
     assert dialog.empty_label.text() == "Nothing due today"
     clock.advance(hours=15)
     window._day_ended()
@@ -1210,7 +2041,7 @@ def test_words_follow_the_day(window, ctx, clock):
 def test_words_follow_every_midnight_on_any_page(window, clock):
     dialog = open_words(window)
     finish_one_session(window)
-    pick(dialog.show_box, "Due")
+    show(dialog, "Due")
     assert dialog.empty_label.text() == "Nothing due today"
     clock.advance(hours=15)
     window._day_ended()
@@ -1241,7 +2072,7 @@ def test_words_keep_their_rows_when_a_refresh_fails(
     window, ctx, monkeypatch,
 ):
     dialog = open_words(window)
-    pick(dialog.show_box, "All")
+    show(dialog, "All")
     statuses = shown(dialog, "Status")
 
     def broken():
@@ -1311,22 +2142,30 @@ def test_words_status_colors_follow_the_theme(qapp, demo_window):
     dialog = open_words(demo_window)
     proxy = dialog.proxy
 
-    def status_color(name: str) -> str | None:
-        row = shown(dialog, "Status").index(name)
-        color = proxy.index(row, COLUMN["Status"]).data(
-            Qt.ItemDataRole.ForegroundRole,
+    show(dialog, "All")
+
+    def chip(name: str) -> tuple[str, str]:
+        """A status cell's chip: background and text color."""
+        index = proxy.index(
+            shown(dialog, "Status").index(name), COLUMN["Status"],
         )
-        return None if color is None else color.name()
+        back = index.data(ui_qt.WordTableModel.CHIP_ROLE)
+        fore = index.data(Qt.ItemDataRole.ForegroundRole)
+        return back.name(), fore.name()
 
     def assert_colors(dark: bool) -> None:
-        assert status_color("Difficult") == ui_qt.BAD[dark]
-        assert status_color("Mastered") == ui_qt.GOOD[dark]
-        assert status_color("Learning") is None
-        palette = dialog.table.palette()
-        role = QPalette.ColorRole
-        for background in (role.Base, role.AlternateBase):
-            for color in (ui_qt.BAD[dark], ui_qt.GOOD[dark]):
-                assert ui_qt.contrast(color, palette.color(background)) >= 4.5
+        tokens = colors.tokens(dark)
+        expected = {
+            "New": ("raised", "muted"),
+            "Learning": ("accent_tint", "accent"),
+            "Due": ("late_tint", "late"),
+            "Difficult": ("wrong_tint", "wrong"),
+            "Mastered": ("right_tint", "right"),
+        }
+        for name, (back, fore) in expected.items():
+            assert chip(name) == (tokens[back], tokens[fore]), name
+            ratio = colors.contrast(tokens[fore], tokens[back])
+            assert ratio >= colors.LEGIBLE, name
 
     assert_colors(dark=False)
     original = QPalette(qapp.palette())
@@ -1345,7 +2184,7 @@ def test_unreadable_words_show_a_message(window, ctx, monkeypatch):
         raise StoreError("disk gone")
 
     monkeypatch.setattr(ctx, "word_rows", broken)
-    click(window.start_page.words_button)
+    click(window.words_button)
     assert window.words_dialog is None
     assert "disk gone" in message_text(window)
     click_ok(window)
@@ -1370,7 +2209,7 @@ def start_timed(
 ) -> ui_qt.StudyPage:
     """Turn the timer on at `level` and start a range drill."""
     page = window.start_page
-    click_text(page.timer_check)
+    click(page.timer_check)
     pick(page.timer_box, labels.TIMER_LEVELS[level])
     start_range(window, start, end)
     study = window.study_page
@@ -1395,23 +2234,23 @@ def test_timer_box_follows_the_check(window):
     assert items == ["Easy, 15 s", "Medium, 10 s", "Hard, 5 s"]
     assert check.toolTip() == labels.TIMER_HINT
     assert box.accessibleName() == labels.TIMER_LEVEL_TITLE
-    click_text(check)
+    click(check)
     assert check.isChecked() and box.isEnabled()
-    click_text(check)
+    click(check)
     assert not box.isEnabled()
 
 
 def test_timer_row_shows_in_every_mode(window):
     page = window.start_page
     for mode in (Mode.RANGE, Mode.DIFFICULT, Mode.SRS):
-        click_text(page.mode_buttons[mode])
+        click(page.mode_buttons[mode])
         assert page.timer_check.isVisibleTo(page)
         assert page.timer_box.isVisibleTo(page)
 
 
 def test_timer_choice_is_saved_and_restored(qapp, window, ctx):
     page = window.start_page
-    click_text(page.timer_check)
+    click(page.timer_check)
     pick(page.timer_box, "Hard, 5 s")
     shortcut(window, "Ctrl+Q")
     saved = Settings.from_dict(ctx.store.load_settings())
@@ -1428,7 +2267,7 @@ def test_timer_choice_is_saved_and_restored(qapp, window, ctx):
 def test_wheel_leaves_the_timer_level_alone_until_it_has_focus(window):
     page = window.start_page
     box = page.timer_box
-    click_text(page.timer_check)
+    click(page.timer_check)
     page.start_button.setFocus()
     event = wheel(box, 1)
     assert box.currentText() == "Medium, 10 s" and not event.isAccepted()
@@ -1438,11 +2277,33 @@ def test_wheel_leaves_the_timer_level_alone_until_it_has_focus(window):
 
 
 def test_start_page_fits_without_scrolling(qapp, window):
-    window.resize(820, 800)
-    qapp.processEvents()
+    window.resize(ui_qt.WINDOW_SIZE)
     page = window.start_page
+    # Going from one column to two takes the layout more than one pass.
+    wait_for(lambda: page.scroller.verticalScrollBar().maximum() == 0)
     assert page.mode is Mode.SRS and page.timer_row.isVisible()
-    assert page.scroller.verticalScrollBar().maximum() == 0
+    # Two columns: the day's numbers and Start beside the settings.
+    side = page.side
+    assert side.width() == ui_qt.SIDE_WIDTH
+    assert side.x() < page.options.x()
+    start = page.start_button.mapTo(window, QPoint(0, 0))
+    assert start.y() + page.start_button.height() <= window.height()
+
+
+def test_start_page_scrolls_as_one_column_when_narrow(qapp, window):
+    page = window.start_page
+    page.start_button.setFocus()
+    window.resize(600, 640)
+    qapp.processEvents()
+    assert page.scroller.isAncestorOf(page.side)
+    # The side column goes first, over the settings.
+    side_top = page.side.mapTo(window, QPoint(0, 0)).y()
+    assert side_top < page.mode_strip.mapTo(window, QPoint(0, 0)).y()
+    assert page.start_button.hasFocus()
+    window.resize(ui_qt.WINDOW_SIZE)
+    qapp.processEvents()
+    assert page.side.x() < page.options.x()
+    assert page.start_button.hasFocus()
 
 
 def test_timer_bar_hidden_without_timer(window):
@@ -1457,9 +2318,9 @@ def test_timer_bar_hidden_without_timer(window):
 
 def test_timer_works_in_every_mode(demo_window, ticker):
     page = demo_window.start_page
-    click_text(page.timer_check)
+    click(page.timer_check)
     for mode in (Mode.SRS, Mode.DIFFICULT, Mode.RANGE):
-        click_text(page.mode_buttons[mode])
+        click(page.mode_buttons[mode])
         click(page.start_button)
         study = demo_window.study_page
         assert study.session.mode is mode
@@ -1495,7 +2356,7 @@ def test_late_row_only_after_a_timed_session(window, ticker):
     assert results.values["late"].text() == "1"
 
     click(results.continue_button)
-    click_text(window.start_page.timer_check)
+    click(window.start_page.timer_check)
     start_range(window, 1, 2)
     answer_all(window)
     assert not any(label.isVisible() for label in late)
@@ -1512,10 +2373,8 @@ def test_time_out_counts_late_and_asks_again(window, ctx, ticker):
 
     assert session.late == 1 and session.mistakes == 0 and session.done == 0
     assert page.verdict_label.text() == "Too slow"
-    for widget in (page.verdict_label, page.feedback_card):
-        assert widget.property("state") == "late"
-    assert page.expected_label.property("state") == "late"
-    assert page.expected_label.text() == word.display
+    assert page.verdict_label.property("state") == "late"
+    assert page.expected_label.text() == word.japanese
     assert page.previous_label.text() == word.english
     assert page.answer_label.text() == "Nothing sent in time"
     assert page.mistakes_label.text() == "0 mistakes, 1 late"
@@ -1575,7 +2434,7 @@ def test_last_word_time_out_comes_back(window, ticker):
     assert results.values["percent"].text() == "33%"
 
 
-def test_timer_turns_red(window, ticker):
+def test_timer_warns_in_the_late_color(window, ticker):
     page = start_timed(window, 1, 3)
     bar = page.timer_bar
 
@@ -1584,10 +2443,11 @@ def test_timer_turns_red(window, ticker):
 
     run_out(page, ticker, 6.9)
     assert bar.property("state") == "normal" and bar.value() == 310
-    assert chunk_color() == window.theme.accent
+    assert chunk_color() == window.theme.accent_bg
     run_out(page, ticker, 0.2)
+    # The last seconds in the late color, as in the GTK version, not red.
     assert bar.property("state") == "low" and bar.value() == 290
-    assert chunk_color() == window.theme.bad
+    assert chunk_color() == window.theme.late
     answer(window, page.session.current.kana)
     assert bar.property("state") == "normal" and bar.value() == 1000
 
@@ -1619,7 +2479,7 @@ def test_enter_before_time_out_answers(window, ticker):
     ticker.advance(10)
     press(page.answer_edit, Qt.Key.Key_Return)
     assert session.done == 1 and session.late == 0
-    assert page.verdict_label.text() == "Correct"
+    assert page.verdict_label.text() == "Right"
     assert page.countdown.remaining() == 10
 
 
@@ -1728,15 +2588,15 @@ def test_time_out_error_leaves_the_next_word_its_time(
 ):
     page = start_timed(window, 1, 5)
     session = page.session
-    verdict = labels.verdict
+    feedback_words = labels.feedback_words
 
-    def broken(result):
-        monkeypatch.setattr(labels, "verdict", verdict)
-        raise RuntimeError("verdict broke")
+    def broken(words, result):
+        monkeypatch.setattr(labels, "feedback_words", feedback_words)
+        raise RuntimeError("feedback broke")
 
-    monkeypatch.setattr(labels, "verdict", broken)
+    monkeypatch.setattr(labels, "feedback_words", broken)
     ticker.advance(10)
-    with pytest.raises(RuntimeError, match="verdict broke"):
+    with pytest.raises(RuntimeError, match="feedback broke"):
         page.tick()
     assert session.late == 1
     # Not still run out, which would time the next word out at once.
@@ -1787,7 +2647,7 @@ def test_late_shows_on_results_progress_and_words(window, ticker):
         "percent": "66%",
     }
 
-    click(results.progress_button)
+    click(window.progress_button)
     dialog = window.progress_dialog
     assert dialog.stats.tiles["late"].value_label.text() == "1"
     table = dialog.table
@@ -1800,7 +2660,7 @@ def test_late_shows_on_results_progress_and_words(window, ticker):
     assert cells[1:] == ["Range 1-2", "2", "0", "1", "66%"]
     click(dialog.close_button)
 
-    click(results.words_button)
+    click(window.words_button)
     words = window.words_dialog
     row = shown_row(words, shown(words, "#").index(str(word.id)))
     assert row["Accuracy"] == "0% (0/0/1)"
@@ -1840,7 +2700,7 @@ def test_missed_word_is_due_again_after_stop(window):
 
     click(window.start_page.start_button)
     study = window.study_page
-    assert study.mode_label.text() == "Spaced repetition: 1 review, 9 new"
+    assert window.subtitle_label.text() == "Spaced repetition: 1 review, 9 new"
     assert study.session.current == word
     assert study.prompt_label.text() == word.english
 
@@ -1850,7 +2710,7 @@ def test_missed_word_typed_right_later_is_due_tomorrow(window, ctx, clock):
     click(window.start_page.start_button)
     study = window.study_page
     answer(window, word.kana)
-    assert study.verdict_label.text() == "Correct"
+    assert study.verdict_label.text() == "Right"
     progress = ctx.store.get_progress(word.id)
     assert progress.due == clock().date() + timedelta(days=1)
     assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 1)
@@ -1858,7 +2718,7 @@ def test_missed_word_typed_right_later_is_due_tomorrow(window, ctx, clock):
     stop_and_continue(window)
     assert due_tile(window) == "0"
     click(window.start_page.start_button)
-    assert study.mode_label.text() == "Spaced repetition: 9 new"
+    assert window.subtitle_label.text() == "Spaced repetition: 9 new"
     assert word.id not in study.session.gradable
 
 
@@ -1866,7 +2726,7 @@ def test_time_out_then_stop_keeps_the_word_due_today(
     window, ctx, clock, ticker,
 ):
     page = window.start_page
-    click_text(page.timer_check)
+    click(page.timer_check)
     click(page.start_button)
     study = window.study_page
     assert study.countdown.running
@@ -1893,7 +2753,7 @@ def field_top(window: ui_qt.MainWindow) -> int:
     return edit.mapTo(window, QPoint(0, 0)).y()
 
 
-def test_answer_field_stays_put(qapp, window, words):
+def test_answer_field_stays_put(qapp, window, words, real_fonts):
     sister = words.get(89)
     start_range(window, 89, 89)
     tops = {field_top(window)}
@@ -1919,12 +2779,12 @@ def test_long_answer_does_not_widen_the_window(qapp, window):
     assert len(edit.text()) == labels.MAX_ANSWER_LENGTH
     press(edit, Qt.Key.Key_Return)
     label = window.study_page.answer_label
-    assert label.text().replace("\u200b", "") == "x" * labels.MAX_ANSWER_LENGTH
+    assert label.text() == "x" * labels.MAX_ANSWER_LENGTH
     assert label.minimumSizeHint().width() < 100
     assert window.width() == 560
 
 
-def test_start_page_fits_a_narrow_window(qapp, demo_window):
+def test_start_page_fits_a_narrow_window(qapp, demo_window, real_fonts):
     # 480 leaves room for the wider Windows style; Fusion needs under 360.
     demo_window.resize(480, 640)
     qapp.processEvents()
@@ -1966,13 +2826,19 @@ def wheel(widget: QWidget, notches: int) -> QWheelEvent:
 
 
 def test_wheel_leaves_the_length_alone_until_it_has_focus(qapp, window):
-    # An ignored wheel event goes on to the scroll area. Qt only passes on
-    # real input that way, so scripts/check_buttons.py checks the scroll.
+    # Qt hands an ignored wheel event on to the parents only for real
+    # input, so the scroll area gets the same event here directly.
     page = window.start_page
     spin = page.length_spin
+    window.resize(ui_qt.WINDOW_SIZE.width(), 420)
+    qapp.processEvents()
+    bar = page.scroller.verticalScrollBar()
     page.start_button.setFocus()
+    bar.setValue(0)
     event = wheel(spin, 3)
     assert spin.value() == 20 and not event.isAccepted()
+    wheel(page.scroller.viewport(), 3)
+    assert bar.value() > 0
     spin.setFocus()
     wheel(spin, 1)
     assert spin.value() == 19
@@ -1989,14 +2855,107 @@ def glyph_fonts(widget: QWidget, text: str) -> set[str]:
 def test_kanji_use_a_japanese_font(window):
     if "Noto Sans CJK JP" not in QFontDatabase.families():
         pytest.skip("needs Noto Sans CJK JP")
-    expected = window.study_page.expected_label
-    fonts = glyph_fonts(expected, "送る 近い 曜日")
-    assert fonts == {"Noto Sans CJK JP"}
+    page = window.study_page
+    assert glyph_fonts(page.kana_label, "送る 近い 曜日") == {"Noto Sans CJK JP"}
+    # The previous word's large kanji are serif, where one is installed.
+    if "Noto Serif CJK JP" in QFontDatabase.families():
+        fonts = glyph_fonts(page.expected_label, "送る 近い 曜日")
+        assert fonts == {"Noto Serif CJK JP"}
 
 
 def test_japanese_fonts_come_first_in_the_fallbacks(qapp):
     families = qapp.font().families()
-    assert families[1:3] == ["Noto Sans CJK JP", "Noto Sans JP"]
+    interface = list(ui_qt.UI_FONTS.get(ui_qt.PLATFORM, ()))
+    japanese = families.index(ui_qt.JAPANESE_FONTS[0])
+    # The interface fonts, then the system's, then the Japanese ones ahead
+    # of whatever the system would fall back to.
+    assert families[:len(interface)] == interface
+    assert japanese <= len(interface) + 1
+    assert families[japanese:japanese + 2] == [
+        "Noto Sans CJK JP", "Noto Sans JP",
+    ]
+    assert families[japanese:] == list(ui_qt.JAPANESE_FONTS)
+
+
+def test_stylesheet_keeps_the_fonts_chosen_at_start(qapp, window):
+    chosen = qapp.font()
+    # As qt6ct does once the event loop runs.
+    qapp.setFont(QFont("DejaVu Sans", 10))
+    try:
+        sheet = ui_qt.stylesheet(window.theme)
+    finally:
+        qapp.setFont(chosen)
+    assert f"font-family: {ui_qt.font_list(chosen.families())};" in sheet
+    assert "font-size: 10" not in sheet
+
+
+def test_a_bold_desktop_font_leaves_the_weights_alone(qapp, window, monkeypatch):
+    chosen = qapp.font()
+    bold = QFont(chosen)
+    bold.setWeight(QFont.Weight.Bold)
+    # A platform theme's font is in place before Seito starts.
+    monkeypatch.setattr(ui_qt, "_interface_font", None)
+    qapp.setFont(bold)
+    try:
+        ui_qt.prepare_application(qapp, "io.github.marek_ryan.Seito.Tests")
+        assert ui_qt.interface_font().weight() == QFont.Weight.Normal
+        # And replaces the application font again once the loop runs.
+        qapp.setFont(bold)
+        window.setStyleSheet(ui_qt.stylesheet(window.theme))
+        qapp.processEvents()
+        weights = {
+            label.text(): label.font().weight()
+            for label in window.start_page.findChildren(QLabel)
+        }
+        boxes = window.start_page.findChildren(QCheckBox)
+    finally:
+        qapp.setFont(chosen)
+    for title in (labels.LENGTH, labels.TIMER_TITLE):
+        assert weights[title] == QFont.Weight.Normal, title
+    assert boxes and all(
+        box.font().weight() == QFont.Weight.Normal for box in boxes
+    )
+    assert weights[labels.MODE_HEADING.upper()] == QFont.Weight.DemiBold
+
+
+def test_rows_grow_with_a_large_font(qapp, window, monkeypatch):
+    large = ui_qt.interface_font()
+    large.setPointSizeF(18)
+    monkeypatch.setattr(ui_qt, "_interface_font", large)
+    window.setStyleSheet(ui_qt.stylesheet(window.theme))
+    start_range(window, 1, 2)
+    page = window.study_page
+    answer(window, page.session.current.kana)
+    qapp.processEvents()
+    answer(window, "ちがう")
+    answer_all(window)
+    qapp.processEvents()
+    results = window.results_page
+    row = results.missed_rows.itemAt(0).widget()
+    pill = results.pills.itemAt(0).widget()
+    for widget in (row, pill):
+        for label in widget.findChildren(QLabel):
+            assert label.height() >= label.fontMetrics().height()
+
+
+def test_context_menus_are_readable(qapp, window, monkeypatch):
+    # Seito draws dark while the system's Qt palette stays light, as under
+    # a dark desktop theme without qt6ct.
+    monkeypatch.setattr(ui_qt, "system_dark", lambda: True)
+    window.apply_theme()
+    look = window.theme
+    assert look.dark
+    assert qapp.palette().color(QPalette.ColorRole.Window).lightness() > 128
+    menu = window.start_page.from_edit.createStandardContextMenu()
+    try:
+        menu.ensurePolished()
+        image = menu.grab().toImage()
+        back = image.pixelColor(menu.width() - 3, menu.height() // 2).name()
+        text = menu.palette().color(QPalette.ColorRole.WindowText).name()
+        assert back == look.surface
+        assert colors.contrast(text, back) >= colors.LEGIBLE
+    finally:
+        menu.deleteLater()
 
 
 def test_unreadable_data_folder_shows_a_message(qapp, ctx, data_dir):
@@ -2023,75 +2982,261 @@ def _background(widget: QWidget) -> QColor:
     return widget.grab().toImage().pixelColor(3, 3)
 
 
-def _assert_readable(theme: ui_qt.Theme) -> None:
-    foregrounds = (theme.text, theme.muted, theme.good, theme.bad, theme.warn)
-    for foreground in foregrounds:
-        for background in (theme.window, theme.card):
-            assert ui_qt.contrast(foreground, background) >= 4.5
-    assert ui_qt.contrast(theme.on_accent, theme.accent) >= 4.5
-    assert ui_qt.contrast(theme.good, theme.good_soft) >= 4.5
-    assert ui_qt.contrast(theme.bad, theme.bad_soft) >= 4.5
-    assert ui_qt.contrast(theme.warn, theme.warn_soft) >= 4.5
+def token_values(look: ui_qt.Theme) -> dict[str, str]:
+    return {name: getattr(look, name) for name in colors.TOKENS_LIGHT}
+
+
+def _assert_readable(look: ui_qt.Theme) -> None:
+    pairs = {
+        "text": ("window", "surface", "raised"),
+        "muted": ("window", "surface", "raised"),
+        "accent": ("surface", "accent_tint"),
+        "right": ("surface", "right_tint"),
+        "wrong": ("surface", "wrong_tint"),
+        "late": ("surface", "late_tint"),
+        "on_accent": ("accent_bg",),
+        "toggle_text": ("toggle_on",),
+    }
+    for foreground, backgrounds in pairs.items():
+        for background in backgrounds:
+            ratio = colors.contrast(
+                getattr(look, foreground), getattr(look, background),
+            )
+            assert ratio >= colors.LEGIBLE, (foreground, background, ratio)
 
 
 def test_light_theme(window, qapp):
-    theme = window.theme
-    assert not theme.dark
-    _assert_readable(theme)
-    assert _background(window).name() == qapp.palette().color(
-        QPalette.ColorRole.Window
-    ).name()
-    assert _background(window).lightness() > 200
+    look = window.theme
+    assert not look.dark and look.desktop is None
+    # Seito's own colors, not the system palette's.
+    assert token_values(look) == colors.TOKENS_LIGHT
+    _assert_readable(look)
+    assert _background(window).name() == colors.TOKENS_LIGHT["window"]
+    # Set on the window, so the system palette can still be read.
+    assert qapp.palette().color(QPalette.ColorRole.Window).name() != (
+        look.window
+    )
+    assert window.palette().color(QPalette.ColorRole.Window).name() == (
+        look.window
+    )
+    card = window.study_page.feedback_card
+    start_range(window, 1, 2)
+    assert card_color(card) == look.surface
+    assert text_color(window.start_page.mode_hint) == look.muted
 
 
 def test_dark_theme(window, qapp, dark):
-    theme = window.theme
-    assert theme.dark and theme.window == "#323232"
-    _assert_readable(theme)
-    assert _background(window).name() == "#323232"
-    muted = window.start_page.mode_hint
-    muted.ensurePolished()
-    assert muted.palette().color(muted.foregroundRole()).name() == theme.muted
+    look = window.theme
+    # A dark system asks for dark; the colors are Seito's own all the same.
+    assert look.dark and look.desktop is None
+    assert token_values(look) == colors.TOKENS_DARK
+    _assert_readable(look)
+    assert _background(window).name() == colors.TOKENS_DARK["window"]
+    assert text_color(window.start_page.mode_hint) == look.muted
 
     finish_one_session(window)
-    click(window.results_page.progress_button)
+    click(window.progress_button)
     figure = window.progress_dialog.canvas.figure
-    assert to_hex(figure.get_facecolor()) == "#323232"
+    assert to_hex(figure.get_facecolor()) == look.surface
+    assert window.progress_dialog.chart_theme == look
 
 
 def test_theme_follows_a_live_switch(window, qapp):
     finish_one_session(window)
-    click(window.results_page.progress_button)
+    click(window.progress_button)
     light_figure = window.progress_dialog.canvas.figure
     original = QPalette(qapp.palette())
     try:
         qapp.setPalette(dark_palette())
         qapp.processEvents()
         assert window.theme.dark
+        assert _background(window).name() == colors.TOKENS_DARK["window"]
         dialog = window.progress_dialog
         assert dialog.canvas.figure is not light_figure
-        assert to_hex(dialog.canvas.figure.get_facecolor()) == "#323232"
+        facecolor = to_hex(dialog.canvas.figure.get_facecolor())
+        assert facecolor == colors.TOKENS_DARK["surface"]
     finally:
         qapp.setPalette(original)
         qapp.processEvents()
     assert not window.theme.dark
+    assert _background(window).name() == colors.TOKENS_LIGHT["window"]
 
 
 def test_check_boxes_are_drawn_in_theme_colors(window, dark):
     box = window.start_page.category_boxes[1]
+    assert box.isChecked()
     option = QStyleOptionButton()
     box.initStyleOption(option)
     rect = box.style().subElementRect(
         QStyle.SubElement.SE_CheckBoxIndicator, option, box,
     )
     image = box.grab().toImage()
-    accent = QColor(window.theme.accent)
-    colors = {
+    drawn = {
         image.pixelColor(x, y).name()
         for x in range(rect.left(), rect.right() + 1)
         for y in range(rect.top(), rect.bottom() + 1)
     }
-    assert accent.name() in colors
+    assert window.theme.accent_bg in drawn
+    assert window.theme.on_accent in drawn
+
+
+def test_timer_switch_is_drawn_in_theme_colors(window):
+    switch = window.start_page.timer_check
+    look = window.theme
+
+    def track() -> str:
+        """The track's color on the side away from the knob."""
+        x = 8 if switch.isChecked() else switch.width() - 8
+        image = switch.grab().toImage()
+        return image.pixelColor(x, switch.height() // 2).name()
+
+    assert not switch.isChecked() and track() == look.divider
+    click(switch)
+    assert switch.isChecked() and track() == look.accent_bg
+    assert window.start_page.timer_box.isEnabled()
+
+
+# A dark desktop theme as the picker writes it, with a blue accent.
+NIGHT = {
+    "bg": "#1a1b26", "shade": "#16161e", "surface": "#1f2335",
+    "surface_alt": "#24283b", "raised": "#1e2030", "selection": "#283457",
+    "frame": "#3b4261", "border": "#2f344d", "text": "#c0caf5",
+    "text_bright": "#dde3fa", "dim": "#a9b1d6", "accent": "#7aa2f7",
+    "on_accent": "#1a1b26", "highlight": "#ff9e64", "error": "#f7768e",
+}
+
+
+def write_theme(folder: Path, name: str = "night", **ui: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    data = {"version": 1, "name": name, "mode": "dark", "ui": NIGHT | ui}
+    (folder / "colors.json").write_text(json.dumps(data))
+    return folder
+
+
+@pytest.fixture
+def theme_folder(tmp_path, monkeypatch) -> Path:
+    """THEME_CURRENT, in a state folder of its own as the picker keeps it."""
+    folder = tmp_path / "state" / "current"
+    folder.parent.mkdir(parents=True)
+    monkeypatch.setenv("THEME_CURRENT", str(folder))
+    return folder
+
+
+def pick_theme(link: Path, name: str) -> None:
+    """Write a theme and point the link at it, as the picker does."""
+    target = write_theme(link.parent / "themes" / name, name=name)
+    spare = link.with_name("current.new")
+    spare.symlink_to(target, target_is_directory=True)
+    os.replace(spare, link)
+
+
+def wait_for(condition, seconds: float = 3) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert condition()
+
+
+@pytest.mark.skipif(
+    not ui_qt.FOLLOWS_DESKTOP_THEME, reason="the desktop theme is Linux only",
+)
+def test_desktop_theme_tints_the_window(qapp, ctx, theme_folder):
+    write_theme(theme_folder)
+    win = _open_window(qapp, ctx)
+    try:
+        look = win.theme
+        assert look.desktop is not None and look.desktop.name == "night"
+        # Dark from the theme's own mode, though the system is light.
+        assert look.dark
+        # The accent follows the theme in full; the page only a tint of it.
+        assert look.accent_bg == NIGHT["accent"]
+        assert look.window not in (NIGHT["bg"], colors.TOKENS_DARK["window"])
+        assert look.window == colors.blend(
+            colors.TOKENS_DARK["window"], NIGHT["bg"], colors.BASE_STRENGTH,
+        )
+        assert token_values(look) == colors.tokens(True, look.desktop)
+        _assert_readable(look)
+        assert _background(win).name() == look.window
+        page = win.start_page
+        assert text_color(page.stats["due"].value_label) == look.accent
+    finally:
+        _close_window(qapp, win)
+
+
+@pytest.mark.skipif(
+    not ui_qt.FOLLOWS_DESKTOP_THEME, reason="the desktop theme is Linux only",
+)
+def test_desktop_theme_switch_is_followed(qapp, ctx, theme_folder):
+    win = _open_window(qapp, ctx)
+    try:
+        assert win.theme.desktop is None
+        finish_one_session(win)
+        click(win.progress_button)
+        first_chart = win.progress_dialog.canvas
+        pick_theme(theme_folder, "night")
+        wait_for(lambda: win.theme.desktop is not None)
+        assert win.theme.accent_bg == NIGHT["accent"]
+        assert _background(win).name() == win.theme.window
+        dialog = win.progress_dialog
+        assert dialog.canvas is not first_chart
+        assert dialog.chart_theme == win.theme
+        # Back to the base theme: Seito's own look again.
+        pick_theme(theme_folder, colors.BASE_THEME)
+        wait_for(lambda: win.theme.desktop is None)
+        assert token_values(win.theme) == colors.TOKENS_LIGHT
+    finally:
+        _close_window(qapp, win)
+
+
+@pytest.mark.skipif(
+    not ui_qt.FOLLOWS_DESKTOP_THEME, reason="the desktop theme is Linux only",
+)
+def test_desktop_theme_installed_after_start_is_followed(
+    qapp, ctx, tmp_path, monkeypatch,
+):
+    # The picker runs for the first time while Seito is open: not even its
+    # state folder is there yet.
+    folder = tmp_path / "state" / "theme" / "current"
+    monkeypatch.setenv("THEME_CURRENT", str(folder))
+    win = _open_window(qapp, ctx)
+    try:
+        assert win.theme.desktop is None
+        write_theme(folder)
+        wait_for(lambda: win.theme.desktop is not None)
+        assert win.theme.accent_bg == NIGHT["accent"]
+    finally:
+        _close_window(qapp, win)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["", "{not json", '{"version": 1, "name": "x", "mode": "dim"}'],
+)
+def test_unusable_desktop_theme_keeps_the_own_look(
+    qapp, ctx, theme_folder, contents,
+):
+    theme_folder.mkdir()
+    if contents:
+        (theme_folder / "colors.json").write_text(contents)
+    win = _open_window(qapp, ctx)
+    try:
+        assert win.theme.desktop is None
+        assert token_values(win.theme) == colors.TOKENS_LIGHT
+    finally:
+        _close_window(qapp, win)
+
+
+def test_windows_keeps_the_own_look(qapp, ctx, theme_folder, monkeypatch):
+    # Only the Linux picker writes a desktop theme; elsewhere it isn't read.
+    write_theme(theme_folder)
+    monkeypatch.setattr(ui_qt, "FOLLOWS_DESKTOP_THEME", False)
+    win = _open_window(qapp, ctx)
+    try:
+        assert win.theme.desktop is None
+        assert token_values(win.theme) == colors.TOKENS_LIGHT
+        assert not hasattr(win, "_theme_watcher")
+    finally:
+        _close_window(qapp, win)
 
 
 # ----------------------------------------------------------------------
@@ -2150,7 +3295,7 @@ class Driven(ui_qt.MainWindow):
             QTimer.singleShot(50, self.open_progress_and_study)
 
     def open_progress_and_study(self):
-        self.start_page.progress_button.click()
+        self.progress_button.click()
         QTimer.singleShot(300, self.study_then_quit)
 
     def study_then_quit(self):

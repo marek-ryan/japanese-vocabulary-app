@@ -11,6 +11,7 @@ from seito.session import (
     TIMER_SECONDS,
     TIMER_WARNING,
     Countdown,
+    HistoryNotSaved,
     InvalidRange,
     NothingToStudy,
     SessionError,
@@ -20,6 +21,7 @@ from seito.session import (
     TimerLevel,
     build_overview,
     build_word_rows,
+    difficult_rows,
     parse_range,
     start_session,
     word_row_matches,
@@ -554,6 +556,21 @@ def test_failed_history_row_still_ends_the_session(
     assert store.sessions() == []
 
 
+def test_failed_history_row_still_gives_the_last_answer(
+    words, store, clock, monkeypatch,
+):
+    settings = Settings(mode=Mode.RANGE, range_start=1, range_end=1)
+    session = begin(words, store, clock, settings)
+    word = session.current
+    fail_once(monkeypatch, store, "add_session")
+    with pytest.raises(HistoryNotSaved, match="disk full") as caught:
+        session.submit(word.kana)
+    assert isinstance(caught.value, StoreError)
+    result = caught.value.result
+    assert result.word == word and result.correct and result.finished
+    assert result.answer == word.kana and result.graded
+
+
 # ----------------------------------------------------------------------
 # SRS sessions
 # ----------------------------------------------------------------------
@@ -782,6 +799,29 @@ def test_difficult_mode_takes_the_weakest_first(words, store, clock):
     settings = Settings(mode=Mode.DIFFICULT, length=2)
     session = begin(words, store, clock, settings)
     assert set(asked_order(session)) == {21, 23}
+
+
+def test_difficult_rows_are_what_the_session_draws_from(
+    words, store, clock,
+):
+    today = clock().date()
+    future = today + timedelta(days=3)
+    # A difficult word that is also due reads as due in the word list.
+    store.save_progress(learned(40, today, seen=5, correct=1, wrong=4))
+    store.save_progress(learned(41, future, seen=5, correct=0, wrong=5))
+    store.save_progress(learned(42, future, seen=4, correct=2, wrong=2))
+    store.save_progress(learned(43, future, seen=8, correct=4, wrong=4))
+    store.save_progress(learned(44, future, seen=10, correct=9, wrong=1))
+    rows = build_word_rows(words, store, today)
+    assert {row.word.id: row.status for row in rows}[40] is Status.DUE
+
+    hard = difficult_rows(rows)
+    assert [row.word.id for row in hard] == [41, 40, 43, 42]
+    overview = build_overview(words, store, Settings(), today)
+    assert len(hard) == overview.difficult
+    settings = Settings(mode=Mode.DIFFICULT, length=2)
+    session = begin(words, store, clock, settings)
+    assert set(asked_order(session)) == {41, 40}
 
 
 def test_practice_can_take_a_word_off_the_difficult_list(words, store, clock):

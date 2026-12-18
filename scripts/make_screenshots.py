@@ -4,13 +4,21 @@ Each run starts Seito the way `python main.py --demo` does, so the progress
 is generated in a temporary folder and no real data is read. The clock is
 fixed, so the images come out the same each time and carry no capture
 time. It then walks one session through every screen: start, a prompt, a
-right answer, a wrong one, the results, Progress and an error message.
+right answer, a wrong one, the results, Progress, Words and an error
+message.
 
     xvfb-run -a -s "-screen 0 1400x1000x24" python scripts/make_screenshots.py
+
+SEITO_SHOT_THEME names a desktop theme under ~/.local/state/theme to match;
+without it Seito keeps its own colors. SEITO_SHOT_FONT sets the GTK
+interface font, such as "Bitstream Vera Sans 12".
 
 By default it saves the images the README uses into images/. With --out it
 saves every screen of every set (GTK and Qt, light and dark) into that
 folder instead, for checking them all. Each set runs in its own process.
+--size WxH opens the window at that size instead of the default. The
+virtual screen has to be larger than that, such as -screen 0 2600x1700x24
+for 2176x1224, or the toolkit shrinks the window to fit.
 
 The windows take the keyboard focus while it works, so it only runs on a
 virtual X display. It forces GTK and Qt onto X11 and refuses a display
@@ -40,6 +48,15 @@ from typing import Any
 from PIL import Image
 
 REPO = Path(__file__).resolve().parents[1]
+# Screenshot runs stay silent.
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+# The desktop theme applies only when a run names one, so a plain run keeps
+# Seito's own colors whatever the desktop has.
+desktop_theme = os.environ.get("SEITO_SHOT_THEME")
+os.environ["THEME_CURRENT"] = (
+    str(Path.home() / ".local/state/theme" / desktop_theme)
+    if desktop_theme else "/nonexistent"
+)
 sys.path.insert(0, str(REPO))
 
 from seito import app as seito_app  # noqa: E402
@@ -63,9 +80,6 @@ SETTLE_MS = 450
 TYPING_MS = 160
 # Long enough to read the whole answer before it is submitted.
 TYPED_MS = 600
-# The Qt window opens tall enough for the start page. A session needs less,
-# and the README shot would be a third empty.
-QT_STUDY_SIZE = (720, 560)
 # Qt on a bare X server has no dark theme to follow, so dark mode gets a
 # palette close to what a dark desktop theme hands Qt.
 DARK_PALETTE = {
@@ -188,6 +202,10 @@ class Driver(abc.ABC):
         """The main window, or with `dialog` the dialog in front of it."""
 
     @abc.abstractmethod
+    def opened_size(self) -> tuple[int, int]:
+        """The main window's size as opened, any frame included."""
+
+    @abc.abstractmethod
     def start(self) -> None: ...
 
     @abc.abstractmethod
@@ -198,6 +216,9 @@ class Driver(abc.ABC):
 
     @abc.abstractmethod
     def open_progress(self) -> None: ...
+
+    @abc.abstractmethod
+    def open_words(self) -> None: ...
 
     @abc.abstractmethod
     def close_dialog(self) -> None: ...
@@ -212,7 +233,9 @@ class Driver(abc.ABC):
     def quit(self) -> None: ...
 
 
-def scenario(driver: Driver, record: Recorder) -> Iterator[int]:
+def scenario(
+    driver: Driver, record: Recorder, size: tuple[int, int] | None = None,
+) -> Iterator[int]:
     """Walk one session through every screen. Yields pauses in ms."""
     ctx = driver.ctx
 
@@ -231,6 +254,11 @@ def scenario(driver: Driver, record: Recorder) -> Iterator[int]:
             record.frame(driver.capture(), hold)
 
     yield SETTLE_MS
+    if size is not None and (opened := driver.opened_size()) != size:
+        raise RuntimeError(
+            "the window opened at {}x{}, not {}x{}: the screen has to be "
+            "larger than the window".format(*opened, *size),
+        )
     shoot("start", 1800)
     driver.start()
     yield SETTLE_MS
@@ -261,6 +289,11 @@ def scenario(driver: Driver, record: Recorder) -> Iterator[int]:
     shoot("progress", dialog=True)
     driver.close_dialog()
     yield SETTLE_MS
+    driver.open_words()
+    yield SETTLE_MS * 2
+    shoot("words", dialog=True)
+    driver.close_dialog()
+    yield SETTLE_MS
     driver.back_to_start()
     yield SETTLE_MS
 
@@ -272,9 +305,11 @@ def scenario(driver: Driver, record: Recorder) -> Iterator[int]:
     yield SETTLE_MS
 
 
-def drive(driver: Driver, record: Recorder) -> None:
+def drive(
+    driver: Driver, record: Recorder, size: tuple[int, int] | None = None,
+) -> None:
     """Run the scenario on the toolkit's main loop, then close the app."""
-    steps = scenario(driver, record)
+    steps = scenario(driver, record, size)
 
     def step() -> None:
         try:
@@ -308,6 +343,8 @@ class GtkDriver(Driver):
         settings = self.Gtk.Settings.get_default()
         settings.props.gtk_cursor_blink = False
         settings.props.gtk_enable_animations = False
+        if os.environ.get("SEITO_SHOT_FONT"):
+            settings.props.gtk_font_name = os.environ["SEITO_SHOT_FONT"]
         Adw.StyleManager.get_default().set_color_scheme(
             Adw.ColorScheme.FORCE_DARK if self.dark
             else Adw.ColorScheme.FORCE_LIGHT
@@ -346,6 +383,10 @@ class GtkDriver(Driver):
             left, top, left + window.get_width(), top + window.get_height(),
         ))
 
+    def opened_size(self) -> tuple[int, int]:
+        surface = self.window.get_surface()
+        return surface.get_width(), surface.get_height()
+
     def start(self) -> None:
         self.window.start_button.emit("clicked")
 
@@ -359,6 +400,9 @@ class GtkDriver(Driver):
 
     def open_progress(self) -> None:
         self.window.progress_button.emit("clicked")
+
+    def open_words(self) -> None:
+        self.window.words_button.emit("clicked")
 
     def close_dialog(self) -> None:
         dialog = self.window.get_visible_dialog()
@@ -429,16 +473,21 @@ class QtDriver(Driver):
         self.QCursor.setPos(screen.right(), screen.bottom())
         widget = window
         if dialog:
-            widget = window.message or window.progress_dialog or window
+            widget = (
+                window.message or window.progress_dialog
+                or window.words_dialog or window
+            )
         buffer = self.QBuffer()
         buffer.open(self.QIODevice.OpenModeFlag.WriteOnly)
         widget.grab().save(buffer, "PNG")
         return Image.open(io.BytesIO(bytes(buffer.data())))
 
-    def start(self) -> None:
+    def opened_size(self) -> tuple[int, int]:
         window = self.window
-        window.resize(*QT_STUDY_SIZE)
-        window.start_page.start_button.click()
+        return window.width(), window.height()
+
+    def start(self) -> None:
+        self.window.start_page.start_button.click()
 
     def type(self, text: str) -> None:
         self.window.study_page.answer_edit.setText(text)
@@ -449,11 +498,14 @@ class QtDriver(Driver):
         )
 
     def open_progress(self) -> None:
-        self.window.results_page.progress_button.click()
+        self.window.progress_button.click()
+
+    def open_words(self) -> None:
+        self.window.words_button.click()
 
     def close_dialog(self) -> None:
         window = self.window
-        dialog = window.message or window.progress_dialog
+        dialog = window.message or window.progress_dialog or window.words_dialog
         if dialog is not None:
             dialog.reject()
 
@@ -483,11 +535,16 @@ def seed_sessions(seed: int) -> None:
     seito_app.start_session = start
 
 
-def take(ui: str, theme: str, out: Path, keep: Collection[str] | None) -> int:
+def take(
+    ui: str, theme: str, out: Path, keep: Collection[str] | None,
+    size: tuple[int, int] | None = None,
+) -> int:
     """Take one set in this process and return the exit code."""
     seed_sessions(SESSION_SEED)
     record = Recorder(out, f"{ui}-{theme}", keep)
     module = importlib.import_module(f"seito.ui_{ui}")
+    if size is not None:
+        set_window_size(ui, module, size)
     run_ui = module.run
     drivers: list[Driver] = []
 
@@ -495,7 +552,7 @@ def take(ui: str, theme: str, out: Path, keep: Collection[str] | None) -> int:
         driver = (GtkDriver if ui == "gtk" else QtDriver)(ctx, theme == "dark")
         drivers.append(driver)
         driver.prepare()
-        drive(driver, record)
+        drive(driver, record, size)
         return run_ui(ctx)
 
     module.run = run
@@ -511,6 +568,27 @@ def take(ui: str, theme: str, out: Path, keep: Collection[str] | None) -> int:
         return 1
     record.write_gif()
     return 0
+
+
+def set_window_size(ui: str, module: Any, size: tuple[int, int]) -> None:
+    """Open the toolkit's window at `size` instead of its default."""
+    if ui == "gtk":
+        module.DEFAULT_SIZE = size
+    else:
+        from PySide6.QtCore import QSize
+
+        module.WINDOW_SIZE = QSize(*size)
+
+
+def window_size(text: str) -> tuple[int, int]:
+    """A WxH argument as (width, height)."""
+    try:
+        width, height = (int(part) for part in text.lower().split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not WxH: {text}") from None
+    if width <= 0 or height <= 0:
+        raise argparse.ArgumentTypeError(f"not a window size: {text}")
+    return width, height
 
 
 def on_wayland_desktop() -> bool:
@@ -546,12 +624,20 @@ def main() -> int:
         "--out", type=Path, metavar="DIR",
         help="save every screen into DIR instead of the README images",
     )
+    parser.add_argument(
+        "--size", type=window_size, metavar="WxH",
+        help="open the window at this size instead of the default",
+    )
     args = parser.parse_args()
     # Both toolkits would rather open a Wayland window when they can, and
     # that would land on the desktop instead of the virtual display.
     os.environ.pop("WAYLAND_DISPLAY", None)
     os.environ["GDK_BACKEND"] = "x11"
     os.environ["QT_QPA_PLATFORM"] = "xcb"
+    # Without the desktop's Qt settings (qt6ct and the like), whose palette
+    # and fonts would otherwise decide the look.
+    os.environ.pop("QT_QPA_PLATFORMTHEME", None)
+    os.environ.pop("QT_STYLE_OVERRIDE", None)
     # Off the desktop's message bus: a demo window already open there would
     # be handed the run, and nothing would be saved.
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = (
@@ -565,7 +651,7 @@ def main() -> int:
     keep = None if args.out else README_IMAGES
 
     if args.ui and args.theme:
-        return take(args.ui, args.theme, out, keep)
+        return take(args.ui, args.theme, out, keep, args.size)
 
     sets = [
         (ui, theme)
@@ -580,6 +666,8 @@ def main() -> int:
         command = [sys.executable, __file__, "--ui", ui, "--theme", theme]
         if args.out:
             command += ["--out", str(out)]
+        if args.size:
+            command += ["--size", "x".join(map(str, args.size))]
         status = subprocess.run(command, check=False).returncode or status
     return status
 

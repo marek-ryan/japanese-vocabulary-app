@@ -51,6 +51,8 @@ from seito.words import Word, WordList
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
+    from seito.theme import ChartColors
+
 UI_CHOICES = ("gtk", "qt")
 # Adw.Dialog and Adw.AlertDialog are new in libadwaita 1.5. Older systems,
 # such as Debian 12 and Ubuntu 22.04, get the Qt version.
@@ -193,7 +195,8 @@ class AppContext:
         """Submit an answer and play the matching sound.
 
         Returns None for blank input. Raises StoreError if progress can't
-        be saved.
+        be saved, or HistoryNotSaved, carrying the result, if only the
+        history row of a finished session can't.
         """
         result = session.submit(text)
         if result is not None:
@@ -229,6 +232,7 @@ class AppContext:
         dark: bool = False,
         background: str | None = None,
         font: str | None = None,
+        colors: ChartColors | None = None,
     ) -> Figure:
         """The progress chart, in the window's theme and font family."""
         # matplotlib takes a while to load, and only Progress needs it.
@@ -236,6 +240,7 @@ class AppContext:
 
         return build_progress_figure(
             self.history(), dark=dark, background=background, font=font,
+            colors=colors,
         )
 
     def _stop_running(self) -> None:

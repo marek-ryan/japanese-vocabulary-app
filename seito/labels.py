@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
 
 from seito.session import (
@@ -67,11 +70,13 @@ WORD_COLUMNS = (
 WORD_NUMERIC = (
     True, False, False, False, False, True, False, True, True, False, True,
 )
+# The two Japanese captions depend on the spelling and reading.
 FEEDBACK_ROWS = (
-    ("prompt", "Previous word"),
-    ("expected", "Correct answer"),
-    ("also", "Also right"),
+    ("prompt", "English"),
+    ("expected", ""),
+    ("kana", ""),
     ("answer", "Your answer"),
+    ("also", "Also right"),
 )
 
 LENGTH = "Words per session"
@@ -94,9 +99,26 @@ TIMER_LEVELS = {
 LATE_VERDICT = "Too slow"
 LATE_ANSWER = "Nothing sent in time"
 PROMPT_HINT = "Type it in Japanese, then press Enter"
-NO_ANSWERS_YET = "No answers yet"
 NO_SESSIONS = "No sessions yet"
 NO_SESSIONS_HINT = "Finish or stop a session to see it here."
+TODAY_FORMAT = "%A %-d %B"
+MODE_HEADING = "Mode"
+PREVIOUS_WORD = "Previous word"
+SIDE_PLACEHOLDER = "Your last answer is checked here while you type the next."
+THIS_SESSION = "This session"
+SESSION_COUNTS = (("right", "right"), ("missed", "missed"), ("late", "late"))
+MISSED_TITLE = "Missed this session"
+NOTHING_MISSED = "Nothing missed."
+PERCENT_CAPTION = "of your answers right"
+CHART_TITLE = "Success per session"
+RECENT_TITLE = "Recent sessions"
+SESSION_WORDS_TITLE = "Words this session"
+# The short verdict on the feedback chip, for each answer_state.
+VERDICT_CHIPS = {
+    "correct": "Right", "again": "Comes back",
+    "wrong": "Wrong", "late": "Too slow",
+}
+NO_DIFFICULT_WORDS = "No difficult words yet."
 
 CANT_START = "Can't start"
 STORE_PROBLEM = "Problem with the data folder"
@@ -135,6 +157,25 @@ _NOTHING_SHOWN = {
 }
 # Above every number, so a word without a value sorts last.
 _NO_VALUE = math.inf
+# The results score is colored as right from here, as late below LOW_SCORE.
+GOOD_SCORE = 80
+LOW_SCORE = 60
+# How bad an answer_state is, for a word answered more than once. A word
+# that came back after "again" and was then typed right is done, so its
+# later "correct" wins.
+_STATE_RANK = {"again": -1, "correct": 0, "late": 1, "wrong": 2}
+# The most bubbles the session card shows. A longer session gives each
+# one several words.
+MAX_SLOTS = 40
+
+
+@dataclass(frozen=True)
+class MissedWord:
+    """A word answered wrong or late this session, and how often."""
+
+    word: Word
+    misses: int
+    late: int
 
 
 def plural(count: int, noun: str) -> str:
@@ -420,6 +461,19 @@ def answer_text(result: AnswerResult) -> str:
     return LATE_ANSWER if result.late else result.answer
 
 
+def japanese_caption(text: str) -> str:
+    """The script of a spelling or reading on the previous word card."""
+    scripts = {
+        unicodedata.name(ch, "").partition(" ")[0]
+        for ch in unicodedata.normalize("NFKC", text)
+    }
+    if "CJK" in scripts:
+        return "Kanji"
+    if "KATAKANA" in scripts:
+        return "Kana" if "HIRAGANA" in scripts else "Katakana"
+    return "Hiragana"
+
+
 def feedback_words(
     words: WordList, result: AnswerResult,
 ) -> tuple[Word | None, list[str]]:
@@ -437,3 +491,140 @@ def feedback_words(
         if word.display != shown.display and word.display not in others:
             others.append(word.display)
     return shown, others
+
+
+def next_session_text(
+    mode: Mode,
+    overview: Overview | None,
+    length: int,
+    new_left: int,
+    range_size: int | None,
+) -> str:
+    """What Start would ask, e.g. "Next: up to 10 reviews + 10 new"."""
+    if overview is None:
+        return "Next: -"
+    if mode is Mode.RANGE:
+        if not range_size:
+            return "Next: pick a valid range"
+        return f"Next: up to {plural(range_size, 'word')}"
+    if mode is Mode.DIFFICULT:
+        count = min(overview.difficult, length)
+        if not count:
+            return "Next: no difficult words yet"
+        return f"Next: up to {count} difficult"
+    reviews = min(overview.due, length)
+    new = min(overview.new_today, length - reviews, new_left)
+    if not reviews and not new:
+        return "Next: nothing due or new today"
+    parts = []
+    if reviews:
+        parts.append(plural(reviews, "review"))
+    if new:
+        parts.append(f"{new} new")
+    return "Next: up to " + " + ".join(parts)
+
+
+def missed_count_text(misses: int, late: int) -> str:
+    """How a missed word went, e.g. "2 misses, 1 late"."""
+    parts = []
+    if misses:
+        parts.append(f"{misses} miss" if misses == 1 else f"{misses} misses")
+    if late:
+        parts.append(f"{late} late")
+    return ", ".join(parts)
+
+
+def mastered_text(count: int) -> str:
+    return f"{count} mastered"
+
+
+def session_counts(session: Session) -> dict[str, int]:
+    """The study page's tally, keyed as SESSION_COUNTS."""
+    return {
+        "right": session.done,
+        "missed": session.mistakes,
+        "late": session.late,
+    }
+
+
+def session_slots(
+    results: Sequence[AnswerResult], total: int,
+) -> list[str | None]:
+    """One slot per word of the session, in the order they were typed right.
+
+    A done word's slot holds its worst answer_state on the way: "wrong",
+    "late", or "correct" when it never missed. Words not done yet are None.
+    Above MAX_SLOTS words, each of MAX_SLOTS slots stands for a run of them
+    and fills once all of its words are done, with the worst among them.
+    """
+    worst: dict[int, str] = {}
+    done: list[int] = []
+    for result in results:
+        state = answer_state(result)
+        word_id = result.word.id
+        if state in ("wrong", "late"):
+            if _STATE_RANK[state] > _STATE_RANK[worst.get(word_id, "correct")]:
+                worst[word_id] = state
+        elif state == "correct" and word_id not in done:
+            done.append(word_id)
+    slots: list[str | None] = [
+        worst.get(word_id, "correct") for word_id in done[:total]
+    ]
+    slots += [None] * (total - len(slots))
+    if total <= MAX_SLOTS:
+        return slots
+    shared: list[str | None] = []
+    for index in range(MAX_SLOTS):
+        start = index * total // MAX_SLOTS
+        end = (index + 1) * total // MAX_SLOTS
+        states = [state for state in slots[start:end] if state is not None]
+        if len(states) < end - start:
+            shared.append(None)
+        else:
+            shared.append(max(states, key=_STATE_RANK.__getitem__))
+    return shared
+
+
+def missed_words(results: Sequence[AnswerResult]) -> list[MissedWord]:
+    """The words answered wrong or late, in the order first missed."""
+    counts: dict[int, list[int]] = {}
+    words: dict[int, Word] = {}
+    for result in results:
+        state = answer_state(result)
+        if state not in ("wrong", "late"):
+            continue
+        tally = counts.setdefault(result.word.id, [0, 0])
+        tally[0 if state == "wrong" else 1] += 1
+        words[result.word.id] = result.word
+    return [
+        MissedWord(words[word_id], misses, late)
+        for word_id, (misses, late) in counts.items()
+    ]
+
+
+def session_words(
+    results: Sequence[AnswerResult],
+) -> list[tuple[Word, str]]:
+    """Each word asked, in the order first answered, with its worst
+    answer_state: "wrong" over "late" over "correct" over "again".
+
+    A word that came back and was then typed right shows as "correct", as
+    in session_slots."""
+    worst: dict[int, tuple[Word, str]] = {}
+    for result in results:
+        state = answer_state(result)
+        seen = worst.get(result.word.id)
+        if seen is None or _STATE_RANK[state] > _STATE_RANK[seen[1]]:
+            worst[result.word.id] = (result.word, state)
+    return list(worst.values())
+
+
+def score_state(percent: int | None) -> str | None:
+    """The answer_state the results score is colored as, if any."""
+    if percent is None:
+        return None
+    if percent >= GOOD_SCORE:
+        return "correct"
+    if percent < LOW_SCORE:
+        return "late"
+    return None

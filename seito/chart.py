@@ -7,7 +7,6 @@ pyplot window is ever created and closing the app ends the process.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
 from matplotlib import font_manager
@@ -24,45 +23,7 @@ from matplotlib.text import Text
 from matplotlib.ticker import FixedLocator, PercentFormatter
 
 from seito.store import Mode, SessionRecord
-
-
-@dataclass(frozen=True)
-class Theme:
-    surface: str
-    ink: str
-    muted: str
-    grid: str
-    axis: str
-    line: str
-    modes: dict[Mode, str]
-
-
-LIGHT = Theme(
-    surface="#fcfcfb",
-    ink="#0b0b0b",
-    muted="#52514e",
-    grid="#e1e0d9",
-    axis="#c3c2b7",
-    line="#c3c2b7",
-    modes={
-        Mode.SRS: "#2a78d6",
-        Mode.RANGE: "#eb6834",
-        Mode.DIFFICULT: "#1baf7a",
-    },
-)
-DARK = Theme(
-    surface="#1a1a19",
-    ink="#ffffff",
-    muted="#c3c2b7",
-    grid="#2c2c2a",
-    axis="#383835",
-    line="#52514e",
-    modes={
-        Mode.SRS: "#3987e5",
-        Mode.RANGE: "#d95926",
-        Mode.DIFFICULT: "#199e70",
-    },
-)
+from seito.theme import CHART_DARK, CHART_LIGHT, ChartColors
 
 MODE_NAMES = {
     Mode.SRS: "SRS",
@@ -162,17 +123,21 @@ def build_progress_figure(
     dark: bool = False,
     background: str | None = None,
     font: str | None = None,
+    colors: ChartColors | None = None,
 ) -> Figure:
     """Plot each session's success rate against the day it finished.
 
     Args:
         records: sessions in any order; rows without answers are skipped,
             and so are sessions more than CHART_DAYS before the latest.
-        dark: use the dark palette.
+        dark: use Seito's own dark colors.
         background: color behind the plot, to blend with the window.
         font: the interface's font family, used when matplotlib has it.
+        colors: the colors to draw with, from theme.chart_colors; they
+            take the place of `dark`.
     """
-    figure = _plot(records, DARK if dark else LIGHT, background)
+    chosen = colors or (CHART_DARK if dark else CHART_LIGHT)
+    figure = _plot(records, chosen, background)
     family = usable_font(font)
     if family is not None:
         _use_font(figure, family)
@@ -180,9 +145,10 @@ def build_progress_figure(
 
 
 def _plot(
-    records: Sequence[SessionRecord], theme: Theme, background: str | None,
+    records: Sequence[SessionRecord], colors: ChartColors,
+    background: str | None,
 ) -> Figure:
-    surface = background or theme.surface
+    surface = background or colors.surface
     figure = Figure(figsize=(8, 3.6), layout="constrained")
     figure.set_facecolor(surface)
     axes = figure.add_subplot()
@@ -208,23 +174,20 @@ def _plot(
     for side in ("top", "right"):
         axes.spines[side].set_visible(False)
     for side in ("left", "bottom"):
-        axes.spines[side].set_color(theme.axis)
-    axes.tick_params(colors=theme.muted, labelcolor=theme.muted)
-    axes.grid(axis="y", color=theme.grid, linewidth=0.75)
+        axes.spines[side].set_color(colors.axis)
+    axes.tick_params(colors=colors.muted, labelcolor=colors.muted)
+    axes.grid(axis="y", color=colors.grid, linewidth=0.75)
     axes.set_axisbelow(True)
     axes.set_ylim(-5, 105)
     axes.yaxis.set_major_locator(FixedLocator([0, 25, 50, 75, 100]))
     axes.yaxis.set_major_formatter(PercentFormatter(decimals=0))
-    axes.set_title(
-        "Success per session", color=theme.ink, loc="left", fontsize=11,
-    )
 
     if not points:
         axes.set_xticks([])
         axes.text(
             0.5, 0.5, "No sessions yet",
             transform=axes.transAxes, ha="center", va="center",
-            color=theme.muted, fontsize=11,
+            color=colors.muted, fontsize=11,
         )
         return figure
 
@@ -232,7 +195,7 @@ def _plot(
     scores = [point[1] for point in points]
     axes.plot(
         times, scores,
-        color=theme.line, linewidth=1.5, solid_joinstyle="round", zorder=2,
+        color=colors.line, linewidth=1.5, solid_joinstyle="round", zorder=2,
     )
     present = [mode for mode in Mode if any(p[2] is mode for p in points)]
     for mode in present:
@@ -242,7 +205,7 @@ def _plot(
             linestyle="none",
             marker=MODE_MARKERS[mode],
             markersize=7,
-            markerfacecolor=theme.modes[mode],
+            markerfacecolor=colors.modes[mode],
             markeredgecolor=surface,
             markeredgewidth=1.5,
             zorder=3,
@@ -255,7 +218,7 @@ def _plot(
     )
     axes.xaxis.set_major_locator(locator)
     axes.xaxis.set_major_formatter(_DayFormatter(locator))
-    axes.xaxis.get_offset_text().set_color(theme.muted)
+    axes.xaxis.get_offset_text().set_color(colors.muted)
     first, last = times[0], times[-1]
     if last - first < timedelta(days=2):
         # One or two days: show a few days around them instead of letting
@@ -274,19 +237,19 @@ def _plot(
                 linestyle="none",
                 marker=MODE_MARKERS[mode],
                 markersize=7,
-                markerfacecolor=theme.modes[mode],
+                markerfacecolor=colors.modes[mode],
                 markeredgecolor=surface,
                 label=MODE_NAMES[mode],
             )
             for mode in present
         ]
-        # Below the axis, so it can't run into the title in a narrow window.
+        # Outside the axes, so it never covers a point.
         figure.legend(
             handles=handles,
             loc="outside lower center",
             ncols=len(handles),
             frameon=False,
-            labelcolor=theme.muted,
+            labelcolor=colors.muted,
             handletextpad=0.3,
             columnspacing=1.2,
         )

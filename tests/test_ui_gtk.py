@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import json
 import os
 import select
 import shutil
@@ -73,15 +74,22 @@ from gi.repository import (  # noqa: E402
     Pango,
 )
 
-from seito import ui_gtk  # noqa: E402
-from seito.labels import MAX_ANSWER_LENGTH, word_sort_keys  # noqa: E402
+from seito import theme, ui_gtk  # noqa: E402
+from seito.labels import (  # noqa: E402
+    MAX_ANSWER_LENGTH,
+    MAX_SLOTS,
+    session_slots,
+    word_sort_keys,
+)
 from seito.paths import DB_NAME  # noqa: E402
 from seito.session import (  # noqa: E402
+    MAX_LENGTH,
     Countdown,
     Settings,
     Show,
     Status,
     TimerLevel,
+    difficult_rows,
     word_row_matches,
 )
 from seito.srs import Progress  # noqa: E402
@@ -312,6 +320,15 @@ def wait_until(
         pump(0.02)
 
 
+def children(widget: Gtk.Widget) -> list[Gtk.Widget]:
+    found = []
+    child = widget.get_first_child()
+    while child is not None:
+        found.append(child)
+        child = child.get_next_sibling()
+    return found
+
+
 def walk(widget: Gtk.Widget) -> Iterator[Gtk.Widget]:
     yield widget
     child = widget.get_first_child()
@@ -322,6 +339,52 @@ def walk(widget: Gtk.Widget) -> Iterator[Gtk.Widget]:
 
 def find(root: Gtk.Widget, kind: type, test=lambda widget: True) -> list:
     return [w for w in walk(root) if isinstance(w, kind) and test(w)]
+
+
+def bounds_in(widget: Gtk.Widget, target: Gtk.Widget) -> Graphene.Rect:
+    """Where a widget is drawn, in `target`'s coordinates."""
+    found, bounds = widget.compute_bounds(target)
+    assert found, f"{widget} is not drawn in {target}"
+    return bounds
+
+
+def same_height(first: int, second: int) -> bool:
+    """Equal, but for the pixel or two that text in another font than
+    Adwaita Sans adds to a card."""
+    return abs(first - second) <= 2
+
+
+def enclosing(widget: Gtk.Widget, css_class: str) -> Gtk.Widget:
+    """The nearest widget with a style class, `widget` or one around it."""
+    holder = widget
+    while not holder.has_css_class(css_class):
+        holder = holder.get_parent()
+        assert holder is not None, f"nothing with {css_class!r} around"
+    return holder
+
+
+def hex_color(rgba: Gdk.RGBA) -> str:
+    return "#" + "".join(
+        f"{round(channel * 255):02x}"
+        for channel in (rgba.red, rgba.green, rgba.blue)
+    )
+
+
+def pixel(widget: Gtk.Widget, x: int, y: int) -> str:
+    """The color a widget paints at a point, as #rrggbb."""
+    width, height = widget.get_width(), widget.get_height()
+    snapshot = Gtk.Snapshot()
+    Gtk.WidgetPaintable(widget=widget).snapshot(snapshot, width, height)
+    viewport = Graphene.Rect().init(0, 0, width, height)
+    texture = widget.get_native().get_renderer().render_texture(
+        snapshot.to_node(), viewport,
+    )
+    downloader = Gdk.TextureDownloader.new(texture)
+    downloader.set_format(Gdk.MemoryFormat.R8G8B8A8)
+    data, stride = downloader.download_bytes()
+    offset = y * stride + x * 4
+    red, green, blue = data.get_data()[offset:offset + 3]
+    return f"#{red:02x}{green:02x}{blue:02x}"
 
 
 def has_focus(widget: Gtk.Widget) -> bool:
@@ -582,42 +645,172 @@ def test_start_page_shows_the_overview(demo_ui):
     assert stats["due"].get_label() == str(overview.due)
     assert stats["new"].get_label() == str(overview.new_today)
     assert stats["studied"].get_label() == str(overview.studied)
+    assert window.studied_total.get_label() == "/ 999"
+    assert window.studied_bar.get_fraction() == pytest.approx(
+        overview.studied / 999,
+    )
+    assert window.mastered_label.get_label() == f"{overview.mastered} mastered"
     assert stats["accuracy"].get_label() == f"{overview.accuracy}%"
     labels = [check.get_label() for check in window.category_checks.values()]
-    assert labels[0] == "Beginner (1-200)"
-    assert labels[-1] == "Expert (801-1000)"
+    assert labels[0] == "Beginner"
+    assert labels[-1] == "Expert"
+    assert window.category_ranks[1].get_label() == "1-200"
+    assert window.category_ranks[5].get_label() == "801-1000"
     beginner = window.category_counts[1].get_label()
     assert beginner == f"{overview.categories[0].new} new"
     assert window.title_widget.get_title() == "Seito (demo)"
 
 
+def test_window_opens_at_its_default_size(ui):
+    window = ui.window
+    surface = window.get_surface()
+    assert window.get_default_size() == (1000, 640)
+    assert (surface.get_width(), surface.get_height()) == (1000, 640)
+    # Start leads the numbers' column, the options fill the other.
+    side = bounds_in(window.start_button, window)
+    options = bounds_in(window.start_scroller, window)
+    assert side.get_x() + side.get_width() < options.get_x()
+
+
+def recent_rows(window: ui_gtk.SeitoWindow) -> list[list[str]]:
+    """The visible recent sessions, each as the texts of its line."""
+    rows = []
+    for row in children(window.recent_list):
+        if row.get_visible():
+            rows.append([label.get_label() for label in find(row, Gtk.Label)])
+    return rows
+
+
+def assert_start_below_recent(window: ui_gtk.SeitoWindow) -> None:
+    card = enclosing(window.recent_list, "seito-card-pad")
+    recent = bounds_in(card, window)
+    start = bounds_in(window.start_button, window)
+    assert window.recent_list.get_height() == 30 * len(recent_rows(window))
+    assert start.get_y() - (recent.get_y() + recent.get_height()) == 16
+    assert start.get_width() == recent.get_width()
+
+
+def test_start_page_shows_the_next_session_and_recent_ones(ui):
+    window = ui.window
+    tokens = theme.tokens(dark=False)
+    hero = enclosing(window.start_stats["due"], "seito-hero")
+    assert enclosing(window.start_stats["new"], "seito-hero") is hero
+    assert window.next_label.is_ancestor(hero)
+    for key in ("due", "new"):
+        number = window.start_stats[key]
+        assert hex_color(number.get_color()) == tokens["accent"]
+    assert window.next_label.get_label() == "Next: up to 10 new"
+    assert recent_rows(window) == [["No sessions yet"]]
+    assert_start_below_recent(window)
+
+    ui.click_text(window.mode_checks[Mode.RANGE])
+    ui.fill(window.from_entry, "3")
+    ui.fill(window.to_entry, "7")
+    wait_until(
+        lambda: window.next_label.get_label() == "Next: up to 5 words",
+        what="the next session to follow the range",
+    )
+    ui.click(window.start_button)
+    ui.wait_for_page("study")
+    while (word := window.session.current) is not None:
+        ui.answer(word.kana)
+    ui.wait_for_page("results")
+    ui.click(window.continue_button)
+    ui.wait_for_page("start")
+    finished = window.ctx.history()[0].finished
+    assert recent_rows(window) == [
+        [finished.strftime("%b %-d"), "Range 3-7", "100%"],
+    ]
+    assert_start_below_recent(window)
+
+
+def test_recent_sessions_are_the_last_four_newest_first(demo_ui):
+    history = demo_ui.window.ctx.history()
+    assert len(history) > 4
+    assert recent_rows(demo_ui.window) == [
+        [
+            record.finished.strftime("%b %-d"), record.mode_label,
+            f"{record.percent}%",
+        ]
+        for record in reversed(history[-4:])
+    ]
+
+
+def test_start_finishes_level_with_the_options(app, demo_ctx, xinput):
+    driver = open_driver(app, demo_ctx, xinput, size=(1200, 760))
+    window = driver.window
+    try:
+        page = window.stack.get_child_by_name("start")
+        for mode in (Mode.SRS, Mode.RANGE, Mode.DIFFICULT):
+            if mode is Mode.SRS:
+                last = window.category_checks[5].get_ancestor(Gtk.ListBoxRow)
+            else:
+                driver.click_text(window.mode_checks[mode])
+                last = enclosing(window.scope_title, "seito-scope")
+            assert last.get_mapped()
+            assert_start_below_recent(window)
+            start = bounds_in(window.start_button, page)
+            end = bounds_in(last, page)
+            bottom = start.get_y() + start.get_height()
+            assert (start.get_width(), start.get_height()) == (340, 48)
+            assert abs(bottom - (end.get_y() + end.get_height())) <= 2
+            options = bounds_in(window.start_scroller, page)
+            assert options.get_x() - (start.get_x() + start.get_width()) == 24
+            assert abs(options.get_y() - (page.get_height() - bottom)) <= 2
+    finally:
+        window.destroy()
+        pump(0.1)
+
+
+def test_start_precedes_the_options_when_stacked(demo_ui):
+    window = demo_ui.window
+    recent = recent_rows(window)
+    window.set_default_size(620, 900)
+    wait_until(lambda: len(recent_rows(window)) == 3, what="panes to stack")
+    window.refresh_start()
+    pump(0.2)
+    assert recent_rows(window) == recent[:3]
+    assert_start_below_recent(window)
+    start = bounds_in(window.start_button, window)
+    options = bounds_in(window.start_scroller, window)
+    assert options.get_y() - (start.get_y() + start.get_height()) == 24
+    assert abs(start.get_width() - options.get_width()) <= 4
+
+    window.set_default_size(1000, 640)
+    wait_until(lambda: recent_rows(window) == recent, what="all four rows")
+
+
 def test_stat_tiles_do_not_light_up_under_the_pointer(ui):
-    tile = ui.window.start_stats["due"].get_parent()
-    child = tile.get_parent()
-    assert isinstance(child, Gtk.FlowBoxChild)
-    native = tile.get_native()
-    local = Graphene.Point()
-    local.x, local.y = tile.get_width() / 2, tile.get_height() / 2
-    ok, point = tile.compute_point(native, local)
-    assert ok
-    dx, dy = native.get_surface_transform()
-    ui.x.move(*ui.x.to_root(ui.xid, point.x + dx, point.y + dy))
-    pump(0.3)
-    assert not child.get_state_flags() & Gtk.StateFlags.PRELIGHT
+    # The numbers only inform: nothing around them reacts to the pointer.
+    window = ui.window
+    surface = theme.tokens(dark=False)["surface"]
+    for key, card_class in (("due", "seito-hero"), ("studied", "seito-tile")):
+        number = window.start_stats[key]
+        card = enclosing(number, card_class)
+        for kind in (Gtk.FlowBoxChild, Gtk.ListBoxRow, Gtk.Button):
+            assert number.get_ancestor(kind) is None
+        spot = (card.get_width() // 2, 4)
+        assert pixel(card, *spot) == surface
+        ui.x.move(*ui.on_screen(number))
+        pump(0.3)
+        assert pixel(card, *spot) == surface
 
 
 def test_mode_radios_toggle_from_their_text(ui):
     window = ui.window
     checks = window.mode_checks
     assert checks[Mode.SRS].get_active()
-    assert window.category_group.get_visible()
+    assert window.category_group.get_mapped()
 
+    # The groups give way to what the range covers.
     ui.click_text(checks[Mode.RANGE])
     assert checks[Mode.RANGE].get_active()
     assert not checks[Mode.SRS].get_active()
     assert window.range_row.get_visible()
     assert not window.length_row.get_visible()
-    assert not window.category_group.get_visible()
+    assert window.scope_stack.get_visible_child_name() == "scope"
+    assert not window.category_group.get_mapped()
+    assert window.scope_title.get_label() == "Ranks 1-10  ·  10 words"
 
     ui.click_text(checks[Mode.DIFFICULT])
     assert checks[Mode.DIFFICULT].get_active()
@@ -625,9 +818,29 @@ def test_mode_radios_toggle_from_their_text(ui):
     assert not window.range_row.get_visible()
     assert "70%" in window.mode_hint.get_label()
 
+    assert window.scope_title.get_label().startswith("Difficult words")
+
     ui.click_text(checks[Mode.SRS])
     assert checks[Mode.SRS].get_active()
-    assert window.category_group.get_visible()
+    assert window.scope_stack.get_visible_child_name() == "groups"
+    wait_until(window.category_group.get_mapped, what="the groups to show")
+
+
+def test_difficult_scope_lists_what_the_session_draws_from(demo_ui):
+    # A difficult word that is also due counts, as in the mode's hint.
+    window = demo_ui.window
+    ctx = window.ctx
+    demo_ui.click_text(window.mode_checks[Mode.DIFFICULT])
+    hard = difficult_rows(ctx.word_rows())
+    assert len(hard) == ctx.overview().difficult
+    assert any(row.status is not Status.DIFFICULT for row in hard)
+    assert window.scope_title.get_label() == (
+        f"Difficult words  ·  {len(hard)}"
+    )
+    listed = [
+        children(line)[0].get_label() for line in children(window.scope_body)
+    ]
+    assert listed == [row.word.japanese for row in hard[:5]]
 
 
 def focus_name(window: Gtk.Window) -> str | None:
@@ -636,10 +849,9 @@ def focus_name(window: Gtk.Window) -> str | None:
     if focus is None:
         return None
     if isinstance(focus, Adw.ActionRow):
-        widget = focus.get_activatable_widget()
-        if isinstance(widget, Gtk.CheckButton):
-            return widget.get_label()
         return focus.get_title()
+    if isinstance(focus, Gtk.ListBoxRow):
+        return find(focus, Gtk.CheckButton)[0].get_label()
     dropdown = focus.get_ancestor(Gtk.DropDown)
     if dropdown is not None:
         return dropdown.get_tooltip_text()
@@ -662,51 +874,54 @@ def tab_stops(ui, count: int, *modifiers: str) -> list[str | None]:
 
 
 def test_tab_goes_through_the_start_page(ui):
-    # Each option is one stop, in order, and Tab never gets stuck.
+    # Each option is one stop, in order, and Tab never gets stuck: Start
+    # leads its column, then the mode strip and the options beside it.
     window = ui.window
     window.progress_button.grab_focus()
     assert tab_stops(ui, 13) == [
-        "Spaced repetition (SRS)", "Word range", "Difficult words", "length",
-        "Timer", "Beginner (1-200)", "Elementary (201-400)",
-        "Intermediate (401-600)", "Advanced (601-800)", "Expert (801-1000)",
-        "Start", "Words", "Progress",
+        "Start", "Spaced repetition", "Word range", "Difficult words",
+        "length", "Timer", "Beginner", "Elementary", "Intermediate",
+        "Advanced", "Expert", "Words", "Progress",
     ]
-    window.start_button.grab_focus()
+    window.timer_row.grab_focus()
     assert tab_stops(ui, 3, "Shift_L") == [
-        "Expert (801-1000)", "Advanced (601-800)", "Intermediate (401-600)",
+        "length", "Difficult words", "Word range",
     ]
 
     ui.click_text(window.mode_checks[Mode.RANGE])
     window.progress_button.grab_focus()
-    assert tab_stops(ui, 7) == [
-        "Spaced repetition (SRS)", "Word range", "Difficult words",
-        "From", "To", "Timer", "Start",
+    assert tab_stops(ui, 8) == [
+        "Start", "Spaced repetition", "Word range", "Difficult words",
+        "From", "To", "Timer", "Words",
     ]
 
     # The time per word is a stop only while the timer is on.
     window.timer_switch.set_active(True)
     window.progress_button.grab_focus()
-    assert tab_stops(ui, 8) == [
-        "Spaced repetition (SRS)", "Word range", "Difficult words",
-        "From", "To", "Timer", "Time per word", "Start",
+    assert tab_stops(ui, 9) == [
+        "Start", "Spaced repetition", "Word range", "Difficult words",
+        "From", "To", "Timer", "Time per word", "Words",
     ]
 
 
 def test_space_on_an_option_row_toggles_it(ui):
     window = ui.window
     check = window.category_checks[3]
-    check.get_ancestor(Adw.ActionRow).grab_focus()
+    check.get_ancestor(Gtk.ListBoxRow).grab_focus()
     ui.key("space")
     pump(0.1)
     assert check.get_active()
     ui.key("space")
     pump(0.1)
     assert not check.get_active()
-    window.mode_checks[Mode.SRS].get_ancestor(Adw.ActionRow).grab_focus()
-    ui.key("Down")
+    # The arrows move along the mode strip, and Space picks.
+    window.mode_checks[Mode.SRS].grab_focus()
+    ui.key("Right")
+    assert has_focus(window.mode_checks[Mode.RANGE])
     ui.key("space")
     pump(0.1)
     assert window.mode_checks[Mode.RANGE].get_active()
+    assert not window.mode_checks[Mode.SRS].get_active()
 
 
 def test_enter_at_launch_starts_a_session(ui):
@@ -792,11 +1007,14 @@ def test_closing_with_nothing_changed_writes_nothing(ui, data_dir):
     assert not data_dir.exists()
 
 
-def test_start_page_fits_without_scrolling(ui):
-    # The timer row leaves room for every SRS option at the default size.
-    assert ui.window.selected_mode() is Mode.SRS
-    position = ui.window.start_scroller.get_vadjustment()
-    assert position.get_upper() <= position.get_page_size()
+@pytest.mark.parametrize("fixture", ["ui", "demo_ui"])
+def test_start_page_fits_without_scrolling(request, fixture):
+    window = request.getfixturevalue(fixture).window
+    assert window.selected_mode() is Mode.SRS
+    page = window.stack.get_child_by_name("start")
+    for scroller in (page, window.start_scroller):
+        position = scroller.get_vadjustment()
+        assert position.get_upper() <= position.get_page_size()
 
 
 def test_timer_level_follows_the_switch(ui):
@@ -955,12 +1173,19 @@ def test_ctrl_w_closes_a_dialog_and_ctrl_q_the_window(ui, opened):
 # ----------------------------------------------------------------------
 
 
+def assert_no_feedback_yet(window: ui_gtk.SeitoWindow) -> None:
+    """The previous-word card holds its place, with nothing in it yet."""
+    assert window.feedback.get_visible()
+    assert window.side_stack.get_visible_child_name() == "idle"
+    assert not window.feedback_status.get_visible()
+
+
 def test_answers_with_enter_and_submit(ui):
     window = ui.window
     ui.start_range(1, 3)
     session = window.session
     assert window.done_label.get_label() == "0 / 3"
-    assert not window.feedback.get_visible()
+    assert_no_feedback_yet(window)
     assert has_focus(window.answer_entry)
 
     first = session.current
@@ -971,10 +1196,12 @@ def test_answers_with_enter_and_submit(ui):
     assert window.answer_entry.get_text() == first.kana
     ui.key("Return")
     assert session.answers == 1
-    assert window.feedback_status.get_label() == "Correct"
-    assert window.feedback_status.has_css_class("success")
+    assert window.feedback_status.get_label() == "Right"
+    assert window.feedback_status.has_css_class("correct")
+    assert window.side_stack.get_visible_child_name() == "feedback"
     assert window.feedback_values["prompt"].get_label() == first.english
-    assert window.feedback_values["expected"].get_label() == first.display
+    assert window.feedback_values["expected"].get_label() == first.japanese
+    assert window.feedback_values["kana"].get_label() == first.kana
     assert window.feedback_values["answer"].get_label() == first.kana
     assert window.answer_entry.get_text() == ""
     second = session.current
@@ -986,10 +1213,10 @@ def test_answers_with_enter_and_submit(ui):
     ui.click(window.submit_button)
     assert session.mistakes == 1
     assert window.feedback_status.get_label() == "Wrong"
-    assert window.feedback_status.has_css_class("error")
-    assert not window.feedback_status.has_css_class("success")
-    assert window.feedback_values["expected"].get_label() == second.display
-    assert window.feedback_values["expected"].has_css_class("title-2")
+    assert window.feedback_status.has_css_class("wrong")
+    assert not window.feedback_status.has_css_class("correct")
+    assert window.feedback_values["expected"].get_label() == second.japanese
+    assert window.feedback_values["expected"].has_css_class("seito-jp-display")
     assert window.feedback_values["answer"].get_label() == "ちがう"
     assert window.mistakes_label.get_label() == "1 mistake"
 
@@ -1000,7 +1227,9 @@ def test_answers_with_enter_and_submit(ui):
         asked.append(word.id)
     assert asked.count(second.id) == 2
     ui.wait_for_page("results")
-    assert window.results_page.get_title() == "Session complete"
+    assert bubble_states(window) == session_slots(window.trail, session.total)
+    assert window.words_left.get_label() == "0 left"
+    assert window.results_title.get_label() == "Session complete"
     values = {
         key: label.get_label() for key, label in window.result_values.items()
         if window.result_rows[key].get_visible()
@@ -1036,7 +1265,7 @@ def test_blank_answers_are_ignored(ui):
     ui.answer("　 ")
     ui.click(ui.window.submit_button)
     assert session.answers == 0
-    assert not ui.window.feedback.get_visible()
+    assert_no_feedback_yet(ui.window)
 
 
 def test_extra_enters_after_the_last_word_change_nothing(ui):
@@ -1062,12 +1291,39 @@ def test_extra_enters_after_the_last_word_change_nothing(ui):
     ui.wait_for_page("start")
 
 
-def test_kana_only_word_shows_no_repeated_reading(ui):
-    sore = word_id(ui.window.ctx.words, "それ")
-    ui.start_range(sore, sore)
+@pytest.mark.parametrize(
+    ("spelling", "caption"), [("それ", "Hiragana"), ("テレビ", "Katakana")],
+)
+def test_kana_only_word_shows_one_labeled_spelling(ui, spelling, caption):
+    window = ui.window
+    rank = word_id(window.ctx.words, spelling)
+    ui.start_range(rank, rank)
     ui.answer("これ")
-    expected = ui.window.feedback_values["expected"].get_label()
-    assert expected == "それ"
+    values, captions = window.feedback_values, window.feedback_captions
+    assert values["expected"].get_label() == spelling
+    assert captions["expected"].get_label() == caption
+    assert captions["expected"].get_mapped()
+    assert not values["kana"].get_visible()
+    assert not captions["kana"].get_visible()
+    assert not captions["also"].get_visible()
+
+
+def test_long_spelling_wraps_without_moving_the_band(ui):
+    window = ui.window
+    computer = word_id(window.ctx.words, "コンピューター")
+    ui.start_range(computer, computer)
+    window.set_default_size(840, 760)
+    wait_until(lambda: window.get_width() < 850, what="a narrower card")
+    pump(0.2)
+    band = window.feedback.get_parent()
+    height = band.get_height()
+    ui.answer("ちがう")
+    spelling = window.feedback_values["expected"]
+    assert spelling.get_layout().get_line_count() > 1
+    assert not spelling.get_layout().is_ellipsized()
+    bounds = bounds_in(spelling, window.side_stack)
+    assert bounds.get_y() + bounds.get_height() <= window.side_stack.get_height()
+    assert same_height(band.get_height(), height)
 
 
 def test_katakana_is_accepted_and_other_words_are_listed(ui):
@@ -1077,11 +1333,21 @@ def test_katakana_is_accepted_and_other_words_are_listed(ui):
     ui.start_range(breakfast, breakfast)
     ui.answer("アサゴハン")
     values = window.feedback_values
-    assert window.feedback_status.get_label() == "Correct"
-    assert values["expected"].get_label() == "朝ご飯 [あさごはん]"
+    assert window.feedback_status.get_label() == "Right"
+    assert values["expected"].get_label() == "朝ご飯"
+    assert values["kana"].get_label() == "あさごはん"
+    assert values["kana"].get_visible()
     assert values["also"].get_label() == "朝食 [ちょうしょく]"
     assert values["also"].get_visible()
     assert values["answer"].get_label() == "アサゴハン"
+    assert {
+        key: caption.get_label()
+        for key, caption in window.feedback_captions.items()
+        if caption.get_visible()
+    } == {
+        "prompt": "English", "expected": "Kanji", "kana": "Hiragana",
+        "answer": "Your answer", "also": "Also right",
+    }
     ui.wait_for_page("results")
     ui.click(window.continue_button)
     ui.wait_for_page("start")
@@ -1089,7 +1355,7 @@ def test_katakana_is_accepted_and_other_words_are_listed(ui):
     second_nani = [word.id for word in words if word.japanese == "何"][1]
     ui.start_range(second_nani, second_nani)
     ui.answer("ナニ")
-    assert window.feedback_status.get_label() == "Correct"
+    assert window.feedback_status.get_label() == "Right"
     ui.wait_for_page("results")
 
 
@@ -1100,18 +1366,29 @@ def test_other_word_for_a_shared_prompt_hides_the_asked_one(ui):
     ui.start_range(721, 721)
     ui.answer("だれ")
     status = window.feedback_status
-    assert status.get_label() == (
+    assert status.get_label() == "Comes back"
+    assert status.has_css_class("again")
+    assert not status.has_css_class("correct")
+    # The same accent as the word's dot on the results page.
+    tokens = theme.tokens(dark=False)
+    pump(0.2)
+    assert hex_color(status.get_color()) == tokens["accent"]
+    assert pixel(status, status.get_width() // 2, 1) == tokens["accent_tint"]
+    # With no word to show, the sentence says what happened.
+    note = window.feedback_note
+    assert note.get_visible()
+    assert note.get_label() == (
         "Right, that is 誰. Another word fits too and comes back."
     )
-    assert status.has_css_class("success")
-    assert not status.has_css_class("error")
     values, captions = window.feedback_values, window.feedback_captions
-    for key in ("expected", "also"):
+    for key in ("expected", "kana", "also"):
         assert not values[key].get_visible()
         assert not captions[key].get_visible()
     assert "どなた" not in values["expected"].get_label()
+    assert "どなた" not in values["kana"].get_label()
     assert values["prompt"].get_label() == "who"
     assert values["answer"].get_label() == "だれ"
+    assert values["answer"].get_visible() and captions["answer"].get_visible()
     assert ui.page() == "study"
     assert window.prompt_label.get_label() == "who"
     assert window.session.current.id == 721
@@ -1120,6 +1397,9 @@ def test_other_word_for_a_shared_prompt_hides_the_asked_one(ui):
     assert status.get_label() == "Wrong"
     assert values["expected"].get_visible()
     assert values["expected"].get_label() == "どなた"
+    assert captions["expected"].get_visible()
+    assert captions["expected"].get_label() == "Hiragana"
+    assert not note.get_visible()
 
 
 def test_input_method_commit_then_enter_submits(ui):
@@ -1134,7 +1414,7 @@ def test_input_method_commit_then_enter_submits(ui):
     assert session.answers == 0
     ui.key("Return")
     assert session.answers == 1
-    assert window.feedback_status.get_label() == "Correct"
+    assert window.feedback_status.get_label() == "Right"
     ui.wait_for_page("results")
 
 
@@ -1145,7 +1425,7 @@ def test_stop_saves_the_answers_so_far(ui):
     ui.answer("ちがう")
     ui.click(window.stop_button)
     ui.wait_for_page("results")
-    assert window.results_page.get_title() == "Session stopped"
+    assert window.results_title.get_label() == "Session stopped"
     assert window.result_values["words"].get_label() == "2 of 10"
     history = window.ctx.history()
     assert [(r.answers, r.mistakes) for r in history] == [(2, 1)]
@@ -1157,6 +1437,216 @@ def test_stop_before_any_answer_goes_back_to_start(ui):
     ui.wait_for_page("start")
     assert ui.window.ctx.history() == []
     assert ui.window.title_widget.get_subtitle() == ""
+
+
+def study_cards(window: ui_gtk.SeitoWindow) -> list[Gtk.Widget]:
+    """The answer card, the previous word and the session's tally."""
+    page = window.stack.get_child_by_name("study")
+    stage = find(page, Gtk.Box, lambda box: box.has_css_class("seito-stage"))
+    tally = enclosing(window.session_counts["right"], "seito-session-card")
+    return [stage[0], window.feedback, tally]
+
+
+@pytest.mark.parametrize(
+    ("size", "side_by_side"),
+    [((1200, 760), True), (None, True), ((620, 960), False)],
+)
+def test_previous_word_and_tally_sit_under_the_answer_card(
+    app, ctx, xinput, size, side_by_side,
+):
+    driver = open_driver(app, ctx, xinput, size=size)
+    try:
+        window = driver.window
+        breakfast = word_id(window.ctx.words, "朝ご飯")
+        driver.start_range(breakfast, breakfast + 1)
+        page = window.stack.get_child_by_name("study")
+        band = window.feedback.get_parent()
+        height = band.get_height()
+        assert height > 0
+        # Both words come back. One also has a second correct answer.
+        for answer in ("あ" * MAX_ANSWER_LENGTH, "い" * MAX_ANSWER_LENGTH, "x"):
+            word = window.session.current
+            driver.answer(answer)
+            assert window.feedback_values["also"].get_mapped() == (
+                word.id == breakfast
+            )
+            assert same_height(band.get_height(), height)
+            position = page.get_vadjustment()
+            assert position.get_upper() <= position.get_page_size()
+
+        stage, previous, tally = (
+            bounds_in(card, window) for card in study_cards(window)
+        )
+        under = stage.get_y() + stage.get_height()
+        assert previous.get_y() > under and tally.get_y() > under
+        # The answer card spans the band under it.
+        assert stage.get_x() == previous.get_x()
+        assert (
+            stage.get_x() + stage.get_width()
+            == tally.get_x() + tally.get_width()
+        )
+        if side_by_side:
+            # The previous word is the wider card, the two always level.
+            assert previous.get_x() + previous.get_width() < tally.get_x()
+            assert previous.get_width() > tally.get_width()
+            assert previous.get_y() == tally.get_y()
+            assert previous.get_height() == tally.get_height()
+        else:
+            assert tally.get_y() > previous.get_y() + previous.get_height()
+            assert tally.get_x() == previous.get_x()
+            assert tally.get_width() == previous.get_width()
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+def test_previous_word_shows_the_verdict_only_in_its_chip(ui, ticker):
+    # The card keeps its plain surface and border whatever the answer
+    # was. Only the chip takes the state's color, and the typed text the
+    # wrong color after a wrong answer.
+    window = ui.window
+    tokens = theme.tokens(dark=False)
+    card, status = window.feedback, window.feedback_status
+    values = window.feedback_values
+    start_timed(ui, 1, 5)
+    session = window.session
+    heights = [card.get_height()]
+
+    def check(chip: str, color: str, typed: str) -> None:
+        pump(0.2)
+        assert status.get_label() == chip
+        assert not any(card.has_css_class(name) for name in theme.STATE_COLORS)
+        width, height = card.get_width(), card.get_height()
+        assert pixel(card, width // 2, height - 4) == tokens["surface"]
+        # The edge is smoothed, so its pixel is near the border color.
+        assert distance(pixel(card, 0, height // 2), tokens["border"]) <= 12
+        for key in ("prompt", "expected"):
+            assert hex_color(values[key].get_color()) == tokens["text"]
+        assert hex_color(status.get_color()) == tokens[color]
+        assert pixel(status, status.get_width() // 2, 1) == (
+            tokens[f"{color}_tint"]
+        )
+        assert hex_color(values["answer"].get_color()) == tokens[typed]
+        heights.append(height)
+
+    ui.answer(session.current.kana)
+    check("Right", "right", "text")
+    ui.answer("ちがう")
+    check("Wrong", "wrong", "wrong")
+    assert values["answer"].has_css_class("wrong")
+    run_out(ui, ticker)
+    check("Too slow", "late", "muted")
+    assert values["answer"].has_css_class("late")
+    ui.answer(session.current.kana)
+    check("Right", "right", "text")
+    # The band keeps its height from one answer to the next.
+    assert same_height(min(heights), max(heights))
+
+
+def test_study_shows_no_past_words_outside_the_previous_word(ui):
+    window = ui.window
+    ui.start_range(1, 6)
+    session = window.session
+    first = session.current
+    ui.answer(first.kana)
+    missed = session.current
+    ui.answer("ちがう")
+    previous = session.current
+    ui.answer(previous.kana)
+    assert session.mistakes == 1
+    assert window.feedback_values["expected"].get_label() == previous.japanese
+    page = window.stack.get_child_by_name("study")
+    for label in find(page, Gtk.Label):
+        if label.is_ancestor(window.feedback):
+            continue
+        for word in (first, missed, previous):
+            for text in (word.japanese, word.kana, word.english):
+                assert text not in label.get_label()
+
+
+def bubble_states(window: ui_gtk.SeitoWindow) -> list[str | None]:
+    return [
+        next(
+            (state for state in theme.STATE_COLORS
+             if bubble.has_css_class(state)),
+            None,
+        )
+        for bubble in children(window.session_map)
+    ]
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_tally_counts_answers_and_fills_bubbles_on_completion(ui, ticker, dark):
+    window = ui.window
+    if dark:
+        manager = Adw.StyleManager.get_default()
+        manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        pump(0.2)
+    tokens = theme.tokens(dark)
+    counts = window.session_counts
+
+    def counted() -> dict[str, str]:
+        return {key: label.get_label() for key, label in counts.items()}
+
+    start_timed(ui, 1, 10)
+    session = window.session
+    assert counted() == {"right": "0", "missed": "0", "late": "0"}
+    assert window.words_left.get_label() == "10 left"
+    assert bubble_states(window) == [None] * 10
+    for key, state in ui_gtk.COUNT_STATES.items():
+        color = theme.STATE_COLORS[state]
+        assert hex_color(counts[key].get_color()) == tokens[color]
+
+    right = session.current
+    ui.answer(right.kana)
+    wrong = session.current
+    ui.answer("ちがう")
+    late = session.current
+    run_out(ui, ticker)
+    assert counted() == {"right": "1", "missed": "1", "late": "1"}
+    assert window.words_left.get_label() == "9 left"
+    assert bubble_states(window) == ["correct"] + [None] * 9
+
+    # Typed right at last, a missed word's bubble shows its miss.
+    done = [right.id]
+    while not {wrong.id, late.id} <= set(done):
+        word = session.current
+        ui.answer(word.kana)
+        done.append(word.id)
+        assert bubble_states(window) == session_slots(window.trail, session.total)
+    assert not session.is_finished
+    misses = {wrong.id: "wrong", late.id: "late"}
+    states = [misses.get(word_id, "correct") for word_id in done]
+    assert bubble_states(window) == states + [None] * (10 - len(done))
+    assert counted() == {
+        "right": str(len(done)), "missed": "1", "late": "1",
+    }
+    pump(0.2)
+    bubbles = children(window.session_map)
+    for bubble, state in zip(bubbles, [*states, None], strict=False):
+        color = "slot" if state is None else theme.STATE_COLORS[state]
+        assert bubble.get_width() == bubble.get_height() >= 20
+        center = bubble.get_width() // 2
+        assert pixel(bubble, center, center) == tokens[color]
+        assert pixel(bubble, 0, 0) != tokens[color]
+
+
+def test_a_long_session_shares_bubbles_between_words(ui):
+    window = ui.window
+    ui.start_range(1, 200)
+    session = window.session
+    bubbles = children(window.session_map)
+    assert len(bubbles) == MAX_SLOTS
+    for index, bubble in enumerate(bubbles):
+        assert window.session_map.query_child(bubble)[:2] == (
+            index % 10, index // 10,
+        )
+        assert bubble.get_width() == bubble.get_height() >= 20
+    for _ in range(200 // MAX_SLOTS):
+        ui.answer(session.current.kana)
+        assert bubble_states(window) == session_slots(window.trail, session.total)
+    assert children(window.session_map) == bubbles
+    assert bubble_states(window) == ["correct"] + [None] * (MAX_SLOTS - 1)
 
 
 # ----------------------------------------------------------------------
@@ -1215,13 +1705,13 @@ def test_time_out_counts_late_and_asks_again(ui, ticker):
     wait_until(lambda: session.late == 1, what="the word to time out")
     status = window.feedback_status
     assert status.get_label() == "Too slow"
-    assert status.has_css_class("warning")
-    assert not status.has_css_class("error")
-    assert not status.has_css_class("success")
+    assert status.has_css_class("late")
+    assert not status.has_css_class("wrong")
+    assert not status.has_css_class("correct")
     values = window.feedback_values
     assert values["prompt"].get_label() == word.english
-    assert values["expected"].get_label() == word.display
-    assert values["expected"].has_css_class("title-2")
+    assert values["expected"].get_label() == word.japanese
+    assert values["expected"].has_css_class("seito-jp-display")
     assert values["answer"].get_label() == "Nothing sent in time"
     assert window.mistakes_label.get_label() == "0 mistakes, 1 late"
     assert window.done_label.get_label() == "0 / 5"
@@ -1327,7 +1817,7 @@ def test_enter_before_time_out_answers(ui, ticker):
     ticker.advance(9.9)
     ui.answer(session.current.kana)
     assert session.done == 1 and session.late == 0
-    assert window.feedback_status.get_label() == "Correct"
+    assert window.feedback_status.get_label() == "Right"
 
     # The time is up, but Enter comes before the tick that would see it.
     ticker.advance(10)
@@ -1525,6 +2015,140 @@ def test_late_shows_on_results_progress_and_words(ui, ticker):
 # ----------------------------------------------------------------------
 
 
+def missed_rows(window: ui_gtk.SeitoWindow) -> list[list[str]]:
+    return [
+        [label.get_label() for label in find(row, Gtk.Label)]
+        for row in children(window.missed_list)
+    ]
+
+
+def word_pills(window: ui_gtk.SeitoWindow) -> list[tuple[list[str], str]]:
+    """Each pill's lines, top to bottom, and its dot's state."""
+    pills = []
+    for child in children(window.session_words):
+        dot, spelling = children(child.get_child())
+        state = next(
+            name for name in theme.STATE_COLORS if dot.has_css_class(name)
+        )
+        lines = [label.get_label() for label in find(spelling, Gtk.Label)]
+        pills.append((lines, state))
+    return pills
+
+
+def test_results_list_the_missed_words_and_every_word(ui, ticker):
+    window = ui.window
+    start_timed(ui, 1, 3)
+    session = window.session
+    wrong = session.current
+    ui.answer("ちがう")
+    late = session.current
+    run_out(ui, ticker)
+    asked = [wrong, late]
+    while (word := session.current) is not None:
+        if word not in asked:
+            asked.append(word)
+        ui.answer(word.kana)
+    ui.wait_for_page("results")
+
+    assert missed_rows(window) == [
+        [wrong.display, wrong.english, "1 miss"],
+        [late.display, late.english, "1 late"],
+    ]
+    counts = find(
+        window.missed_list, Gtk.Label,
+        lambda label: label.has_css_class("seito-miss-count"),
+    )
+    assert [label.has_css_class("late") for label in counts] == [False, True]
+    # Every word asked, in the order first answered, by its worst answer.
+    assert word_pills(window) == [
+        ([wrong.kana, wrong.japanese], "wrong"),
+        ([late.kana, late.japanese], "late"),
+        ([asked[2].kana, asked[2].japanese], "correct"),
+    ]
+
+
+@pytest.mark.parametrize("spelling", ["それ", "テレビ"])
+def test_kana_only_pill_has_no_second_reading(ui, spelling):
+    window = ui.window
+    rank = word_id(window.ctx.words, spelling)
+    ui.start_range(rank, rank)
+    ui.answer(spelling)
+    ui.wait_for_page("results")
+    assert word_pills(window) == [([spelling], "correct")]
+
+
+@pytest.mark.parametrize(
+    ("size", "length", "misses"),
+    [
+        ((1200, 760), 20, 12),
+        ((1000, 640), MAX_LENGTH, MAX_LENGTH),
+        ((620, 960), MAX_LENGTH, MAX_LENGTH),
+    ],
+)
+def test_long_results_keep_every_word_and_continue_in_reach(
+    ui, size, length, misses,
+):
+    window = ui.window
+    ui.start_range(1, length)
+    window.set_default_size(*size)
+    wait_until(
+        lambda: window.get_surface().get_width() == size[0],
+        what="the new size",
+    )
+    pump(0.2)
+    asked: list[Word] = []
+    while (word := window.session.current) is not None:
+        answer = word.kana
+        if word not in asked:
+            asked.append(word)
+            if len(asked) <= misses:
+                answer = "ちがう"
+        window.answer_entry.set_text(answer)
+        window.answer_entry.emit("activate")
+    ui.wait_for_page("results")
+    assert len(asked) == length
+    assert missed_rows(window) == [
+        [word.display, word.english, "1 miss"] for word in asked[:misses]
+    ]
+    assert word_pills(window) == [
+        (
+            [word.japanese] if word.kana == word.japanese
+            else [word.kana, word.japanese],
+            "wrong" if index < misses else "correct",
+        )
+        for index, word in enumerate(asked)
+    ]
+
+    page = window.stack.get_child_by_name("results")
+    position = page.get_vadjustment()
+    assert position.get_upper() <= position.get_page_size()
+    button = bounds_in(window.continue_button, page)
+    assert 0 <= button.get_y() <= page.get_height() - button.get_height()
+    for scroller, content in (
+        (window.missed_scroller, window.missed_list),
+        (window.session_scroller, window.session_words),
+    ):
+        scroll = scroller.get_vadjustment()
+        assert scroll.get_value() == 0
+        if length == MAX_LENGTH:
+            assert scroll.get_upper() > scroll.get_page_size()
+            ui.wheel(scroller, 2)
+            assert scroll.get_value() > 0
+            scroll.set_value(0)
+            assert scroller.get_focusable()
+            assert scroller.grab_focus()
+            ui.key("Page_Down")
+            assert scroll.get_value() > 0
+        scroll.set_value(scroll.get_upper())
+        pump(0.2)
+        last = bounds_in(content.get_last_child(), scroller)
+        assert 0 <= last.get_y() <= scroller.get_height() - last.get_height()
+        assert position.get_value() == 0
+    assert bounds_in(window.continue_button, page).get_y() == button.get_y()
+    ui.click(window.continue_button)
+    ui.wait_for_page("start")
+
+
 def test_continue_keeps_the_settings_and_updates_the_counts(ui):
     window = ui.window
     ui.start_range(4, 6)
@@ -1585,9 +2209,24 @@ def test_progress_from_the_results_page(ui):
     ui.start_range(1, 1)
     ui.answer(window.session.current.kana)
     ui.wait_for_page("results")
-    assert window.results_page.get_description() == (
+    # The score says it all, so the sentence stays off the screen.
+    assert window.results_text.get_label() == (
         "1 word, 100% of your answers right."
     )
+    assert not window.results_text.get_visible()
+    assert missed_rows(window) == [["Nothing missed."]]
+    first = window.ctx.words.get(1)
+    assert word_pills(window) == [([first.kana, first.japanese], "correct")]
+    pill = window.session_words.get_first_child()
+    reading, spelling = find(pill, Gtk.Label)
+    top = bounds_in(reading, pill)
+    assert top.get_y() + top.get_height() <= bounds_in(spelling, pill).get_y()
+    assert top.get_height() < spelling.get_height()
+    for scroller in (window.missed_scroller, window.session_scroller):
+        position = scroller.get_vadjustment()
+        assert position.get_upper() <= position.get_page_size()
+        assert not scroller.get_focusable()
+        assert scroller.get_height() < 80
     assert button(window, "Progress") is window.progress_button
     ui.click(window.progress_button)
     dialog = ui.wait_for_dialog(ui_gtk.ProgressDialog)
@@ -1647,7 +2286,7 @@ def test_missed_word_typed_right_later_is_due_tomorrow(ui, clock):
     word = miss_then_stop(ui)
     start_srs(ui)
     ui.answer(word.kana)
-    assert window.feedback_status.get_label() == "Correct"
+    assert window.feedback_status.get_label() == "Right"
     progress = window.ctx.store.get_progress(word.id)
     assert progress.due == clock().date() + timedelta(days=1)
     assert (progress.seen, progress.correct, progress.wrong) == (1, 0, 1)
@@ -1771,9 +2410,23 @@ def test_progress_dialog_with_history(demo_ui):
     assert canvas.get_height() >= 200
     assert not canvas.get_focusable()
     assert not canvas.has_css_class("matplotlib-canvas")
-    assert canvas.figure.axes[0].get_title(loc="left") == "Success per session"
+    # The card's heading names the chart, not the figure.
+    chart_card = enclosing(dialog.chart_box, "seito-card-pad")
+    titles = [label.get_label() for label in find(chart_card, Gtk.Label)]
+    assert "Success per session" in titles
+    assert canvas.figure.axes[0].get_title(loc="left") == ""
 
+    # The tiles, then the chart across the dialog, the history under it.
     table = dialog.table
+    history_card = enclosing(table, "seito-card-pad")
+    tiles, chart, rows = (
+        bounds_in(widget, dialog)
+        for widget in (dialog.stats, chart_card, history_card)
+    )
+    assert chart.get_x() == rows.get_x() == tiles.get_x()
+    assert chart.get_width() == rows.get_width() == tiles.get_width()
+    assert tiles.get_y() + tiles.get_height() <= chart.get_y()
+    assert chart.get_y() + chart.get_height() <= rows.get_y()
     model = table.get_model()
     assert isinstance(model, Gtk.NoSelection)
     assert model.get_n_items() == len(history)
@@ -1848,11 +2501,18 @@ def test_progress_scrolls_in_a_quarter_screen_window(app, demo_ctx, xinput):
         # Opened at the top, with the history further down.
         assert position.get_value() == 0
         assert position.get_upper() > position.get_page_size()
-        # The wheel scrolls over the chart too, both ways.
+        # The wheel scrolls over the chart too, both ways. The tiles fill
+        # the first screen of a window this short, so bring the chart up.
         canvas = chart_canvas(dialog)
+        chart = bounds_in(canvas, dialog.scroller.get_child())
+        middle = chart.get_y() + chart.get_height() / 2
+        position.set_value(middle - position.get_page_size() / 2)
+        pump(0.3)
+        start = position.get_value()
+        assert 0 < start < position.get_upper() - position.get_page_size()
         driver.wheel(canvas, 2)
         down = position.get_value()
-        assert down > 0
+        assert down > start
         driver.wheel(canvas, -2)
         assert position.get_value() < down
 
@@ -1958,6 +2618,28 @@ def click_title(
     driver.click(found[0])
 
 
+def pick_show(
+    driver: Driver, dialog: ui_gtk.WordsDialog, choice: str,
+) -> None:
+    """Click one of the Show strip's choices."""
+    toggle = next(
+        toggle for toggle in dialog.show_toggles.values()
+        if toggle.get_label() == choice
+    )
+    driver.click(toggle)
+    assert toggle.get_active()
+
+
+def shown_choice(dialog: ui_gtk.WordsDialog) -> str:
+    """The Show strip's one active choice."""
+    active = [
+        toggle.get_label() for toggle in dialog.show_toggles.values()
+        if toggle.get_active()
+    ]
+    assert len(active) == 1
+    return active[0]
+
+
 def wait_for_count(dialog: ui_gtk.WordsDialog, text: str) -> None:
     wait_until(
         lambda: dialog.count_label.get_label() == text,
@@ -1989,7 +2671,8 @@ def test_words_open_on_the_studied_words(demo_ui):
     dialog = open_words(demo_ui)
     assert dialog.get_title() == "Words"
     assert has_focus(dialog.search_entry)
-    assert dialog.show_dropdown.get_selected_item().get_string() == "Studied"
+    assert shown_choice(dialog) == "Studied"
+    assert dialog.selected_show() is Show.STUDIED
     assert dialog.group_dropdown.get_selected_item().get_string() == "All"
     assert dialog.count_label.get_label() == (
         f"{overview.studied} of 999 words"
@@ -2014,7 +2697,7 @@ def test_words_open_on_the_studied_words(demo_ui):
 def test_search_narrows_the_words(demo_ui):
     ctx = demo_ui.window.ctx
     dialog = open_words(demo_ui)
-    demo_ui.choose(dialog.show_dropdown, "All")
+    pick_show(demo_ui, dialog, "All")
     wait_for_count(dialog, "999 of 999 words")
 
     demo_ui.fill(dialog.search_entry, "みる")
@@ -2052,27 +2735,30 @@ def test_search_narrows_the_words(demo_ui):
 def test_show_and_group_filter_the_words(demo_ui):
     ctx = demo_ui.window.ctx
     dialog = open_words(demo_ui)
-    styles = {"Difficult": "error", "Mastered": "success"}
+    tokens = theme.tokens(dark=False)
+    colors = {"Difficult": "wrong", "Mastered": "right"}
     for choice, show in (
         ("Difficult", Show.DIFFICULT), ("Mastered", Show.MASTERED),
     ):
-        demo_ui.choose(dialog.show_dropdown, choice)
+        pick_show(demo_ui, dialog, choice)
         expected = matching_ids(ctx, show=show)
         assert expected
         wait_for_count(dialog, f"{len(expected)} of 999 words")
         assert shown_ids(dialog) == expected
-        # The status reads in libadwaita's error or success color.
+        # The status is a chip in its status's color, centered in a row
+        # that leaves room above and below it.
         status = [
             label for label in shown_cells(dialog)
             if label.get_label() == choice
         ]
         assert status
         for label in status:
-            assert label.has_css_class(styles[choice])
-            others = set(styles.values()) - {styles[choice]}
-            assert not any(label.has_css_class(style) for style in others)
+            assert label.has_css_class(show.value)
+            assert hex_color(label.get_color()) == tokens[colors[choice]]
+            assert label.get_valign() is Gtk.Align.CENTER
+            assert 22 <= label.get_height() < label.get_parent().get_height()
 
-    demo_ui.choose(dialog.show_dropdown, "New")
+    pick_show(demo_ui, dialog, "New")
     demo_ui.choose(dialog.group_dropdown, "Expert")
     expected = matching_ids(ctx, show=Show.NEW, group=5)
     wait_for_count(dialog, f"{len(expected)} of 999 words")
@@ -2083,7 +2769,7 @@ def test_show_and_group_filter_the_words(demo_ui):
         row.status is Status.NEW and 801 <= row.word.id <= 1000
         for row in rows
     )
-    demo_ui.choose(dialog.show_dropdown, "All")
+    pick_show(demo_ui, dialog, "All")
     wait_for_count(dialog, "200 of 999 words")
     demo_ui.key("Escape")
     demo_ui.wait_for_no_dialog()
@@ -2118,7 +2804,7 @@ def test_a_header_click_sorts_the_words(demo_ui):
     assert shown_ids(dialog) == expected(0)
 
     # New words have no review date and go last either way.
-    demo_ui.choose(dialog.show_dropdown, "All")
+    pick_show(demo_ui, dialog, "All")
     next_review = 6
     for reverse in (False, True):
         click_title(demo_ui, dialog, "Next review")
@@ -2129,6 +2815,78 @@ def test_a_header_click_sorts_the_words(demo_ui):
             model.get_item(index).row.status is Status.NEW
             for index in range(len(rows), len(ids))
         )
+    demo_ui.key("Escape")
+    demo_ui.wait_for_no_dialog()
+
+
+def test_new_filters_and_sorts_show_the_words_from_the_top(demo_ui):
+    dialog = open_words(demo_ui)
+    scroll = dialog.scroller.get_vadjustment()
+
+    def scroll_down() -> None:
+        scroll.set_value(scroll.get_upper() / 2)
+        pump(0.2)
+        assert scroll.get_value() > 0
+
+    def first_row_on_top() -> None:
+        pump(0.2)
+        assert scroll.get_value() == 0
+        top = min(
+            (label for label in shown_cells(dialog)
+             if label.get_label().isdigit()),
+            key=lambda label: bounds_in(label, dialog.scroller).get_y(),
+        )
+        assert top.get_label() == str(shown_ids(dialog)[0])
+
+    # The list kept whichever row it was on, so the first rows of a new
+    # filter or a new order sat above the view.
+    pick_show(demo_ui, dialog, "All")
+    for choice in ("New", "All"):
+        scroll_down()
+        pick_show(demo_ui, dialog, choice)
+        first_row_on_top()
+    rank = find(
+        dialog.table, Gtk.Label, lambda label: label.get_label() == "#",
+    )
+    for _ in range(2):
+        scroll_down()
+        demo_ui.click(rank[0])
+        first_row_on_top()
+    demo_ui.key("Escape")
+    demo_ui.wait_for_no_dialog()
+
+
+def edge_falls_between_columns(dialog: ui_gtk.WordsDialog) -> bool:
+    """Whether the table's visible right edge is where a column ends."""
+    page = dialog.scroller.get_hadjustment().get_page_size()
+    header = dialog.table.get_first_child()
+    ends = []
+    title = header.get_first_child()
+    while title is not None:
+        found, point = title.compute_point(header, Graphene.Point())
+        assert found
+        ends.append(point.x)
+        title = title.get_next_sibling()
+    ends = [*ends[1:], header.get_width()]
+    return any(abs(end - page) <= 1 for end in ends)
+
+
+def test_words_table_ends_between_two_columns(demo_ui):
+    dialog = open_words(demo_ui)
+    rank = find(
+        dialog.table, Gtk.Label, lambda label: label.get_label() == "#",
+    )
+    for step in ("open", Show.NEW, Show.ALL, "#", "#"):
+        if step == "#":
+            demo_ui.click(rank[0])
+        elif isinstance(step, Show):
+            dialog.show_toggles[step].set_active(True)
+        wait_until(
+            lambda: edge_falls_between_columns(dialog),
+            what=f"the table to end between two columns after {step}",
+        )
+        pump(0.5)
+        assert edge_falls_between_columns(dialog), step
     demo_ui.key("Escape")
     demo_ui.wait_for_no_dialog()
 
@@ -2186,7 +2944,7 @@ def test_words_before_the_first_session(ui):
     assert dialog.empty_page.get_description() == (
         "Pick All to see the whole list."
     )
-    ui.choose(dialog.show_dropdown, "All")
+    pick_show(ui, dialog, "All")
     wait_for_count(dialog, "999 of 999 words")
     assert dialog.stack.get_visible_child_name() == "table"
     cells = {label.get_label() for label in shown_cells(dialog)}
@@ -2209,6 +2967,243 @@ def test_words_filters_stack_in_a_narrow_window(app, demo_ctx, xinput):
     finally:
         driver.window.destroy()
         pump(0.1)
+
+
+# ----------------------------------------------------------------------
+# Desktop theme
+# ----------------------------------------------------------------------
+
+# Two themes in the shape the picker writes: a dark one with a navy
+# surface and a blue accent, and a light one.
+NIGHT = {
+    "bg": "#1a1b26", "shade": "#16161e", "surface": "#1f2335",
+    "surface_alt": "#24283b", "raised": "#1e2030", "selection": "#283457",
+    "frame": "#3b4261", "border": "#2f344d", "text": "#c0caf5",
+    "text_bright": "#dde3fa", "dim": "#a9b1d6", "accent": "#7aa2f7",
+    "on_accent": "#1a1b26", "highlight": "#ff9e64", "error": "#f7768e",
+}
+DAY = {
+    "bg": "#faf4ed", "shade": "#dfdad9", "surface": "#fffaf3",
+    "surface_alt": "#f2e9e1", "selection": "#dfdad9", "frame": "#cecacd",
+    "border": "#e4dfde", "text": "#575279", "text_bright": "#26233a",
+    "dim": "#797593", "accent": "#286983", "on_accent": "#fffaf3",
+    "error": "#b4637a",
+}
+# What _install_css keeps once per process.
+THEME_STATE = ("_css_provider", "_palette", "_theme_monitor")
+
+
+def theme_file(name: str, mode: str, ui: dict[str, str]) -> str:
+    return json.dumps({"version": 1, "name": name, "mode": mode, "ui": ui})
+
+
+def switch_theme(current: Path, folder: Path) -> None:
+    """Point the theme folder at another theme in one step, as the picker
+    does."""
+    link = current.with_name("current.new")
+    link.symlink_to(folder)
+    os.replace(link, current)
+
+
+@pytest.fixture
+def desktop_theme(tmp_path, monkeypatch) -> Iterator[Callable[..., None]]:
+    """A theme folder of the test's own, read afresh by the next window.
+
+    Yields `use(name, text)`, which writes a theme's colors.json and
+    switches to it.
+    """
+    display = Gdk.Display.get_default()
+    saved = {name: getattr(ui_gtk, name) for name in THEME_STATE}
+    if saved["_css_provider"] is not None:
+        Gtk.StyleContext.remove_provider_for_display(
+            display, saved["_css_provider"],
+        )
+    for name in THEME_STATE:
+        setattr(ui_gtk, name, None)
+    current = tmp_path / "state" / "current"
+    current.parent.mkdir()
+    monkeypatch.setenv("THEME_CURRENT", str(current))
+
+    def use(name: str, text: str) -> None:
+        folder = tmp_path / "themes" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "colors.json").write_text(text)
+        switch_theme(current, folder)
+
+    yield use
+    if ui_gtk._theme_monitor is not None:
+        ui_gtk._theme_monitor.cancel()
+    if ui_gtk._css_provider is not None:
+        Gtk.StyleContext.remove_provider_for_display(
+            display, ui_gtk._css_provider,
+        )
+    ui_gtk._theme_forced_scheme = False
+    for name, value in saved.items():
+        setattr(ui_gtk, name, value)
+    if saved["_css_provider"] is not None:
+        saved["_css_provider"].load_from_string(
+            ui_gtk._font_css() + ui_gtk._theme_css(),
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            display, saved["_css_provider"],
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+
+def distance(first: str, second: str) -> int:
+    pairs = zip(
+        bytes.fromhex(first[1:]), bytes.fromhex(second[1:]), strict=True,
+    )
+    return sum((a - b) ** 2 for a, b in pairs)
+
+
+def page_colors(window: ui_gtk.SeitoWindow) -> dict[str, str]:
+    """The accent, card and page colors the start page is drawn in."""
+    hero = enclosing(window.start_stats["due"], "seito-hero")
+    return {
+        "accent": hex_color(window.start_stats["due"].get_color()),
+        "surface": pixel(hero, hero.get_width() // 2, 4),
+        "window": pixel(window, 2, window.get_height() - 2),
+    }
+
+
+def test_a_desktop_theme_lends_its_accent_and_a_tint(
+    app, ctx, xinput, desktop_theme,
+):
+    desktop_theme("night", theme_file("night", "dark", NIGHT))
+    driver = open_driver(app, ctx, xinput)
+    try:
+        window = driver.window
+        assert Adw.StyleManager.get_default().get_dark()
+        palette = theme.desktop_palette()
+        expected = theme.tokens(True, palette)
+        own = theme.tokens(True)
+        shown = page_colors(window)
+        # The accent is the theme's own, the page stays Seito's gray with
+        # only a tint of the theme's navy.
+        assert shown["accent"] == NIGHT["accent"] == expected["accent"]
+        for key, role in (("surface", "surface"), ("window", "bg")):
+            assert shown[key] == expected[key]
+            assert distance(shown[key], own[key]) < distance(
+                shown[key], NIGHT[role],
+            )
+        assert ui_gtk._surface_hex() == expected["surface"]
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [theme_file("genfukei", "dark", NIGHT), "{\"version\": 1, \"name\""],
+    ids=["base theme", "broken file"],
+)
+def test_without_a_usable_theme_seito_keeps_its_own_look(
+    app, ctx, xinput, desktop_theme, text,
+):
+    desktop_theme("other", text)
+    driver = open_driver(app, ctx, xinput)
+    try:
+        assert ui_gtk._palette is None
+        assert not Adw.StyleManager.get_default().get_dark()
+        own = theme.tokens(False)
+        shown = page_colors(driver.window)
+        assert shown == {key: own[key] for key in shown}
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+def test_a_theme_switch_while_open_is_picked_up(
+    app, ctx, xinput, desktop_theme,
+):
+    desktop_theme("night", theme_file("night", "dark", NIGHT))
+    driver = open_driver(app, ctx, xinput)
+    try:
+        window = driver.window
+        assert page_colors(window)["accent"] == NIGHT["accent"]
+        desktop_theme("day", theme_file("day", "light", DAY))
+        wait_until(
+            lambda: page_colors(window)["accent"] == DAY["accent"],
+            what="the new theme's accent",
+        )
+        assert not Adw.StyleManager.get_default().get_dark()
+        expected = theme.tokens(False, theme.desktop_palette())
+        assert page_colors(window)["surface"] == expected["surface"]
+
+        # Back to the base theme: Seito's own look, in the system's mode.
+        desktop_theme("genfukei", theme_file("genfukei", "dark", NIGHT))
+        wait_until(
+            lambda: ui_gtk._palette is None, what="the theme to be dropped",
+        )
+        pump(0.2)
+        own = theme.tokens(Adw.StyleManager.get_default().get_dark())
+        assert page_colors(window)["accent"] == own["accent"]
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+def test_a_theme_folder_made_after_launch_is_picked_up(
+    app, ctx, xinput, desktop_theme, tmp_path, monkeypatch,
+):
+    # The picker's state folder can appear while Seito runs, with the
+    # first theme already in it.
+    current = tmp_path / "later" / "theme" / "current"
+    monkeypatch.setenv("THEME_CURRENT", str(current))
+    driver = open_driver(app, ctx, xinput)
+    try:
+        assert ui_gtk._palette is None
+        folder = tmp_path / "themes" / "night"
+        folder.mkdir(parents=True)
+        (folder / "colors.json").write_text(theme_file("night", "dark", NIGHT))
+        current.parent.mkdir(parents=True)
+        switch_theme(current, folder)
+        # GLib looks for a missing folder every few seconds.
+        wait_until(
+            lambda: page_colors(driver.window)["accent"] == NIGHT["accent"],
+            timeout=12, what="the first theme's accent",
+        )
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+def test_a_theme_switch_redraws_the_chart_once(
+    app, demo_ctx, xinput, desktop_theme,
+):
+    # Dark to light both reloads the colors and flips the mode.
+    desktop_theme("night", theme_file("night", "dark", NIGHT))
+    driver = open_driver(app, demo_ctx, xinput)
+    try:
+        driver.click(driver.window.progress_button)
+        dialog = driver.wait_for_dialog(ui_gtk.ProgressDialog)
+        drawn = []
+        show_chart = dialog.show_chart
+
+        def counted() -> None:
+            drawn.append(Adw.StyleManager.get_default().get_dark())
+            show_chart()
+
+        dialog.show_chart = counted
+        desktop_theme("day", theme_file("day", "light", DAY))
+        wait_until(lambda: drawn, what="the chart to be redrawn")
+        pump(0.5)
+        assert drawn == [False]
+    finally:
+        driver.window.destroy()
+        pump(0.1)
+
+
+def test_css_variables_only_where_gtk_has_them(app, monkeypatch):
+    # GTK before 4.16 has no custom properties and warns about each one.
+    monkeypatch.setattr(Gtk, "get_minor_version", lambda: 14)
+    css = ui_gtk._theme_css()
+    assert ":root" not in css and "--accent-color" not in css
+    assert "@define-color accent_color" in css
+    monkeypatch.undo()
+    if Gtk.get_minor_version() >= 16:
+        assert "--accent-color" in ui_gtk._theme_css()
 
 
 # ----------------------------------------------------------------------
@@ -2300,12 +3295,16 @@ def test_failed_history_row_still_shows_the_results(ui, monkeypatch):
         raise StoreError("disk full")
 
     monkeypatch.setattr(window.ctx.store, "add_session", broken)
-    ui.answer(window.session.current.kana)
+    word = window.session.current
+    ui.answer(word.kana)
     dialog = ui.wait_for_dialog(Adw.AlertDialog)
     assert ui.page() == "results"
     assert "could not be added to your history" in (
-        window.results_page.get_description()
+        window.results_text.get_label()
     )
+    assert window.results_text.get_visible()
+    # The last answer counted, so the word still shows with it.
+    assert word_pills(window) == [([word.kana, word.japanese], "correct")]
     ui.click(button(dialog, "OK"))
     ui.wait_for_no_dialog()
 
@@ -2329,6 +3328,35 @@ def test_unreadable_data_folder_blanks_the_numbers(app, ctx, xinput):
         pump(0.1)
 
 
+def test_unreadable_counts_leave_no_stale_number(demo_ui, monkeypatch):
+    window = demo_ui.window
+    demo_ui.click_text(window.mode_checks[Mode.DIFFICULT])
+    assert children(window.scope_body)
+    assert window.mastered_label.get_label()
+    assert children(window.recent_list)
+
+    def broken():
+        raise StoreError("unreadable")
+
+    monkeypatch.setattr(window.ctx, "overview", broken)
+    window.refresh_start()
+    dialog = demo_ui.wait_for_dialog(Adw.AlertDialog)
+    shown = {label.get_label() for label in window.start_stats.values()}
+    assert shown == {"-"}
+    assert window.studied_total.get_label() == ""
+    assert window.mastered_label.get_label() == ""
+    assert window.studied_bar.get_fraction() == 0
+    for number, meter in window.category_meters.items():
+        assert meter.get_fraction() == 0
+        assert window.category_ranks[number].get_label() == ""
+        assert window.category_counts[number].get_label() == "-"
+    assert children(window.recent_list) == []
+    assert children(window.scope_body) == []
+    assert window.scope_title.get_label() == "Difficult words"
+    demo_ui.click(button(dialog, "OK"))
+    demo_ui.wait_for_no_dialog()
+
+
 def run_families(label: Gtk.Label) -> set[str]:
     """The fonts Pango picks for a label's text.
 
@@ -2343,18 +3371,45 @@ def run_families(label: Gtk.Label) -> set[str]:
     return {item.analysis.font.describe().get_family() for item in items}
 
 
-def test_kanji_use_a_japanese_font(ui):
+@pytest.mark.parametrize(
+    ("key", "font"),
+    [("expected", "Noto Serif CJK JP"), ("answer", "Noto Sans CJK JP")],
+)
+def test_kanji_use_a_japanese_font(ui, key, font):
+    # The previous word is drawn in the serif cut, what was typed in sans.
     font_map = ui.window.get_pango_context().get_font_map()
     installed = {family.get_name() for family in font_map.list_families()}
-    if "Noto Sans CJK JP" not in installed:
-        pytest.skip("needs Noto Sans CJK JP")
-    label = ui.window.feedback_values["expected"]
+    if font not in installed:
+        pytest.skip(f"needs {font}")
+    label = ui.window.feedback_values[key]
     label.set_label("送る 近い 曜日")
-    assert "Noto Sans CJK JP" in run_families(label)
+    assert font in run_families(label)
     assert not {
         family for family in run_families(label)
-        if "CJK" in family and family != "Noto Sans CJK JP"
+        if "CJK" in family and family != font
     }
+
+
+def test_latin_text_keeps_a_latin_font_without_adwaita_sans(ui, monkeypatch):
+    # Where Adwaita Sans is missing, Latin text must not fall through to
+    # the Latin letters of a Japanese font.
+    font_map = ui.window.get_pango_context().get_font_map()
+    installed = {family.get_name() for family in font_map.list_families()}
+    if not installed & set(ui_gtk.LATIN_FONTS):
+        pytest.skip(f"needs one of {ui_gtk.LATIN_FONTS}")
+    provider = ui_gtk._css_provider
+    label = ui.window.prompt_label
+    label.set_label("Seito")
+    monkeypatch.setattr(ui_gtk, "UI_FONT", "No Such Sans")
+    try:
+        provider.load_from_string(ui_gtk._font_css() + ui_gtk._theme_css())
+        pump(0.1)
+        families = run_families(label)
+        assert families
+        assert not any("CJK" in family for family in families)
+    finally:
+        monkeypatch.undo()
+        provider.load_from_string(ui_gtk._font_css() + ui_gtk._theme_css())
 
 
 def test_long_answer_keeps_the_window_size(ui):
@@ -2562,6 +3617,97 @@ def test_process_exits_quickly_after_a_dialog_was_opened(
         assert "closing" in lines, process.stderr.read()
         expected = kind if dialog_state == "open" else "NoneType"
         assert f"dialog {expected}" in lines
+        code = process.wait(timeout=10)
+        assert time.monotonic() - closed_at < 2.0
+        assert code == 0
+        assert "Traceback" not in process.stderr.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+THEME_DRIVER = """
+import os, sys
+from pathlib import Path
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import GLib, Gtk
+from seito import ui_gtk
+from seito.app import main
+
+def step():
+    windows = [w for w in Gtk.Window.list_toplevels()
+               if isinstance(w, ui_gtk.SeitoWindow) and w.get_mapped()]
+    if not windows:
+        return True
+    print("theme", ui_gtk._palette.name, flush=True)
+    switch(sys.argv[1])
+    GLib.timeout_add(50, close_when_switched, windows[0])
+    return False
+
+def switch(folder):
+    current = Path(os.environ["THEME_CURRENT"])
+    link = current.with_name("current.new")
+    link.symlink_to(folder)
+    os.replace(link, current)
+
+def close_when_switched(window):
+    if ui_gtk._palette.name == "night":
+        return True
+    print("theme", ui_gtk._palette.name, flush=True)
+    # A switch still settling as the window goes.
+    switch(sys.argv[2])
+    print("closing", flush=True)
+    window.close()
+    return False
+
+GLib.timeout_add(200, step)
+sys.exit(main(["--demo", "--ui", "gtk"]))
+"""
+
+
+def test_theme_watcher_lets_the_process_exit(tmp_path):
+    folders = {}
+    for name, mode, ui in (
+        ("night", "dark", NIGHT), ("day", "light", DAY),
+        ("genfukei", "light", DAY),
+    ):
+        folders[name] = tmp_path / "themes" / name
+        folders[name].mkdir(parents=True)
+        (folders[name] / "colors.json").write_text(theme_file(name, mode, ui))
+    current = tmp_path / "state" / "current"
+    current.parent.mkdir()
+    current.symlink_to(folders["night"])
+    script = tmp_path / "theme_driver.py"
+    script.write_text(THEME_DRIVER)
+    process = subprocess.Popen(
+        [sys.executable, str(script), str(folders["day"]),
+         str(folders["genfukei"])],
+        cwd=tmp_path,
+        env={
+            **os.environ, "PYTHONPATH": str(REPO),
+            "THEME_CURRENT": str(current),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        lines = []
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            line = process.stdout.readline()
+            if not line:
+                break
+            lines.append(line.strip())
+            if line.strip() == "closing":
+                break
+        closed_at = time.monotonic()
+        assert lines == ["theme night", "theme day", "closing"], (
+            process.stderr.read()
+        )
         code = process.wait(timeout=10)
         assert time.monotonic() - closed_at < 2.0
         assert code == 0
