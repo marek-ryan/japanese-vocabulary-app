@@ -908,8 +908,10 @@ class SeitoWindow(Adw.ApplicationWindow):
         """A scrolling page that keeps `content` to 1120x720 in the middle
         of a large window."""
         centered = content.get_valign() == Gtk.Align.CENTER
-        content.set_margin_top(20 if centered else 16)
-        content.set_margin_bottom(20 if centered else 24)
+        # Centering keeps the content clear of the edges. Its margin only
+        # shows in a window too short for it, before the page scrolls.
+        content.set_margin_top(8 if centered else 16)
+        content.set_margin_bottom(8 if centered else 24)
         for side in ("margin-start", "margin-end"):
             content.set_property(side, 24)
             self.narrow.add_setter(content, side, GObject.Value(int, 12))

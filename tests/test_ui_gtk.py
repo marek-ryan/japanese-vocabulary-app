@@ -348,6 +348,12 @@ def bounds_in(widget: Gtk.Widget, target: Gtk.Widget) -> Graphene.Rect:
     return bounds
 
 
+def same_height(first: int, second: int) -> bool:
+    """Equal, but for the pixel or two that text in another font than
+    Adwaita Sans adds to a card."""
+    return abs(first - second) <= 2
+
+
 def enclosing(widget: Gtk.Widget, css_class: str) -> Gtk.Widget:
     """The nearest widget with a style class, `widget` or one around it."""
     holder = widget
@@ -1317,7 +1323,7 @@ def test_long_spelling_wraps_without_moving_the_band(ui):
     assert not spelling.get_layout().is_ellipsized()
     bounds = bounds_in(spelling, window.side_stack)
     assert bounds.get_y() + bounds.get_height() <= window.side_stack.get_height()
-    assert band.get_height() == height
+    assert same_height(band.get_height(), height)
 
 
 def test_katakana_is_accepted_and_other_words_are_listed(ui):
@@ -1464,7 +1470,7 @@ def test_previous_word_and_tally_sit_under_the_answer_card(
             assert window.feedback_values["also"].get_mapped() == (
                 word.id == breakfast
             )
-            assert band.get_height() == height
+            assert same_height(band.get_height(), height)
             position = page.get_vadjustment()
             assert position.get_upper() <= position.get_page_size()
 
@@ -1534,7 +1540,7 @@ def test_previous_word_shows_the_verdict_only_in_its_chip(ui, ticker):
     ui.answer(session.current.kana)
     check("Right", "right", "text")
     # The band keeps its height from one answer to the next.
-    assert len(set(heights)) == 1
+    assert same_height(min(heights), max(heights))
 
 
 def test_study_shows_no_past_words_outside_the_previous_word(ui):
