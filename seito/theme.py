@@ -4,8 +4,8 @@ Both interfaces draw with the same named tokens: Seito's own light or dark
 set, or that set matched to the desktop theme picker. The picker renders
 the active theme into a folder: $THEME_CURRENT when set, otherwise
 ~/.local/state/theme/current, a link it flips on a switch. Its colors.json
-holds the theme's mode and a "ui" object of #rrggbb roles. Under the base
-theme (genfukei), or without a usable file, Seito keeps its own look.
+holds the theme's mode and a "ui" object of #rrggbb roles. Without a
+usable file Seito keeps its own look.
 No toolkit here, so both interfaces read it.
 """
 
@@ -20,8 +20,6 @@ from pathlib import Path
 from seito.store import Mode
 
 VERSION = 1
-# The picker's base theme: apps keep their own look under it.
-BASE_THEME = "genfukei"
 ROLES = (
     "bg", "shade", "surface", "surface_alt", "raised", "tile", "hover",
     "selection", "frame", "border", "border_inactive", "text", "text_bright",
@@ -183,10 +181,11 @@ def desktop_palette() -> Palette | None:
     """The desktop theme's ui colors and mode, or None to keep Seito's own."""
     try:
         data = json.loads((current_dir() / "colors.json").read_text())
-        if data["version"] != VERSION or data["name"] == BASE_THEME:
+        if data["version"] != VERSION:
             return None
         if data["mode"] not in ("dark", "light"):
             return None
+        name = str(data["name"])
         ui = data["ui"]
         colors = {
             role: ui[role].lower()
@@ -197,7 +196,7 @@ def desktop_palette() -> Palette | None:
         return None
     if not colors:
         return None
-    return Palette(name=str(data["name"]), dark=data["mode"] == "dark", ui=colors)
+    return Palette(name=name, dark=data["mode"] == "dark", ui=colors)
 
 
 def tokens(dark: bool, palette: Palette | None = None) -> dict[str, str]:

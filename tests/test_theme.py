@@ -82,9 +82,10 @@ def test_a_theme_is_read_with_its_mode(folder):
     assert found == theme.Palette(name="night", dark=False, ui=NIGHT)
 
 
-def test_base_theme_keeps_seitos_own(folder):
-    write_theme(folder, name=theme.BASE_THEME)
-    assert theme.desktop_palette() is None
+def test_the_pickers_base_theme_is_matched_too(folder):
+    write_theme(folder, name="genfukei")
+    found = theme.desktop_palette()
+    assert found == theme.Palette(name="genfukei", dark=True, ui=NIGHT)
 
 
 @pytest.mark.parametrize(
@@ -104,9 +105,14 @@ def test_broken_json_keeps_seitos_own(folder):
     assert theme.desktop_palette() is None
 
 
-def test_missing_keys_keep_seitos_own(folder):
+@pytest.mark.parametrize(
+    "data",
+    [{"version": 1}, {"version": 1, "mode": "dark", "ui": NIGHT}],
+    ids=["only-version", "no-name"],
+)
+def test_missing_keys_keep_seitos_own(folder, data):
     folder.mkdir()
-    (folder / "colors.json").write_text(json.dumps({"version": 1}))
+    (folder / "colors.json").write_text(json.dumps(data))
     assert theme.desktop_palette() is None
 
 

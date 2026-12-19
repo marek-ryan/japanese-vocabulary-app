@@ -22,7 +22,7 @@ Runs on Linux and Windows. Progress stays on your machine in one SQLite file.
 - A sound plays for each right, wrong and late answer. Stopping early or closing the window keeps the answers given so far.
 - The **Words** screen lists every word with its status (new, learning, due, difficult or mastered), accuracy, next review and ease (how fast its review gap grows). Search takes kanji, kana, English or a rank. A row of buttons picks studied, due, difficult, mastered, new or all words, and a menu narrows them to one group.
 - The **Progress** screen shows how many words are studied, mastered, due and difficult, the overall accuracy and the number of late answers. A chart under them tracks each session's success rate, and the history below lists every session with its mistakes and late answers. A word counts as mastered once its review gap is 21 days or more.
-- On Linux the colors match the desktop theme when a theme picker writes it as `colors.json` into `$THEME_CURRENT`, by default `~/.local/state/theme/current`. Accents take the theme's colors in full and everything else only a tint of them, and a theme switch shows at once. Under the picker's base theme (genfukei), without that file, and on Windows, Seito keeps its own light and dark colors.
+- On Linux the colors match the desktop theme when a theme picker writes it as `colors.json` into `$THEME_CURRENT`, by default `~/.local/state/theme/current`. Accents take the theme's colors in full and everything else only a tint of them, and a theme switch shows at once. Without that file, and on Windows, Seito keeps its own light and dark colors.
 
 ![Progress in dark mode: the counts, success per session marked by kind of session, and the history](images/gtk-dark-progress.png)
 

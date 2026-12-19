@@ -3095,8 +3095,8 @@ def test_a_desktop_theme_lends_its_accent_and_a_tint(
 
 @pytest.mark.parametrize(
     "text",
-    [theme_file("genfukei", "dark", NIGHT), "{\"version\": 1, \"name\""],
-    ids=["base theme", "broken file"],
+    [theme_file("night", "dim", NIGHT), "{\"version\": 1, \"name\""],
+    ids=["unknown mode", "broken file"],
 )
 def test_without_a_usable_theme_seito_keeps_its_own_look(
     app, ctx, xinput, desktop_theme, text,
@@ -3131,8 +3131,8 @@ def test_a_theme_switch_while_open_is_picked_up(
         expected = theme.tokens(False, theme.desktop_palette())
         assert page_colors(window)["surface"] == expected["surface"]
 
-        # Back to the base theme: Seito's own look, in the system's mode.
-        desktop_theme("genfukei", theme_file("genfukei", "dark", NIGHT))
+        # A theme it cannot read: Seito's own look, in the system's mode.
+        desktop_theme("odd", theme_file("odd", "dim", NIGHT))
         wait_until(
             lambda: ui_gtk._palette is None, what="the theme to be dropped",
         )
@@ -3672,7 +3672,7 @@ def test_theme_watcher_lets_the_process_exit(tmp_path):
     folders = {}
     for name, mode, ui in (
         ("night", "dark", NIGHT), ("day", "light", DAY),
-        ("genfukei", "light", DAY),
+        ("dusk", "light", DAY),
     ):
         folders[name] = tmp_path / "themes" / name
         folders[name].mkdir(parents=True)
@@ -3684,7 +3684,7 @@ def test_theme_watcher_lets_the_process_exit(tmp_path):
     script.write_text(THEME_DRIVER)
     process = subprocess.Popen(
         [sys.executable, str(script), str(folders["day"]),
-         str(folders["genfukei"])],
+         str(folders["dusk"])],
         cwd=tmp_path,
         env={
             **os.environ, "PYTHONPATH": str(REPO),

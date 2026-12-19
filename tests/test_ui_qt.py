@@ -3122,9 +3122,12 @@ def theme_folder(tmp_path, monkeypatch) -> Path:
     return folder
 
 
-def pick_theme(link: Path, name: str) -> None:
-    """Write a theme and point the link at it, as the picker does."""
+def pick_theme(link: Path, name: str, text: str | None = None) -> None:
+    """Write a theme and point the link at it, as the picker does. `text`
+    goes into its colors.json in place of the theme."""
     target = write_theme(link.parent / "themes" / name, name=name)
+    if text is not None:
+        (target / "colors.json").write_text(text)
     spare = link.with_name("current.new")
     spare.symlink_to(target, target_is_directory=True)
     os.replace(spare, link)
@@ -3180,8 +3183,8 @@ def test_desktop_theme_switch_is_followed(qapp, ctx, theme_folder):
         dialog = win.progress_dialog
         assert dialog.canvas is not first_chart
         assert dialog.chart_theme == win.theme
-        # Back to the base theme: Seito's own look again.
-        pick_theme(theme_folder, colors.BASE_THEME)
+        # A theme it cannot read: Seito's own look again.
+        pick_theme(theme_folder, "odd", text="{not json")
         wait_for(lambda: win.theme.desktop is None)
         assert token_values(win.theme) == colors.TOKENS_LIGHT
     finally:
