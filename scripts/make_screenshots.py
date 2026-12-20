@@ -67,9 +67,10 @@ from seito.words import Word, WordList  # noqa: E402
 UIS = ("gtk", "qt")
 THEMES = ("light", "dark")
 README_IMAGES = (
-    "gtk-light-session.gif",
+    "gtk-dark-session.gif",
+    "gtk-dark-words.png",
     "gtk-dark-progress.png",
-    "qt-light-wrong.png",
+    "qt-dark-wrong.png",
 )
 # With this seed the demo session opens on 歩く and 飛ぶ: kanji with
 # their readings, and a believable mix-up (飛行機 for 飛ぶ).
