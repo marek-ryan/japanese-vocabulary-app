@@ -2856,11 +2856,8 @@ def test_kanji_use_a_japanese_font(window):
     if "Noto Sans CJK JP" not in QFontDatabase.families():
         pytest.skip("needs Noto Sans CJK JP")
     page = window.study_page
-    assert glyph_fonts(page.kana_label, "送る 近い 曜日") == {"Noto Sans CJK JP"}
-    # The previous word's large kanji are serif, where one is installed.
-    if "Noto Serif CJK JP" in QFontDatabase.families():
-        fonts = glyph_fonts(page.expected_label, "送る 近い 曜日")
-        assert fonts == {"Noto Serif CJK JP"}
+    for label in (page.kana_label, page.expected_label):
+        assert glyph_fonts(label, "送る 近い 曜日") == {"Noto Sans CJK JP"}
 
 
 def test_japanese_fonts_come_first_in_the_fallbacks(qapp):
