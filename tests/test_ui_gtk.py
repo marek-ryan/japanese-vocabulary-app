@@ -3371,12 +3371,9 @@ def run_families(label: Gtk.Label) -> set[str]:
     return {item.analysis.font.describe().get_family() for item in items}
 
 
-@pytest.mark.parametrize(
-    ("key", "font"),
-    [("expected", "Noto Serif CJK JP"), ("answer", "Noto Sans CJK JP")],
-)
-def test_kanji_use_a_japanese_font(ui, key, font):
-    # The previous word is drawn in the serif cut, what was typed in sans.
+@pytest.mark.parametrize("key", ["expected", "kana", "answer"])
+def test_kanji_use_a_japanese_font(ui, key):
+    font = "Noto Sans CJK JP"
     font_map = ui.window.get_pango_context().get_font_map()
     installed = {family.get_name() for family in font_map.list_families()}
     if font not in installed:

@@ -296,7 +296,7 @@ button.seito-stage-button {
 .seito-previous { font-size: 14pt; font-weight: 600; }
 
 .seito-jp-display {
-  font-family: "Noto Serif CJK JP", "Noto Sans CJK JP", serif;
+  font-family: "Noto Sans CJK JP", "Noto Sans JP", sans-serif;
   font-size: 33pt;
   font-weight: 700;
 }

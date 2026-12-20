@@ -157,15 +157,6 @@ JAPANESE_FONTS = (
     "IPAexGothic",
     "IPAGothic",
 )
-# The previous word's large kanji.
-JAPANESE_SERIF_FONTS = (
-    "Noto Serif CJK JP",
-    "Noto Serif JP",
-    "Source Han Serif JP",
-    "Yu Mincho",
-    "MS Mincho",
-    "IPAexMincho",
-)
 # The body text's least point size, as libadwaita's default font has it.
 BASE_POINT_SIZE = 11
 # Point size and weight for each label role; None keeps the base size.
@@ -448,9 +439,6 @@ QWidget {{
 {type_rules}
 {japanese_roles}, QLineEdit#answer {{ font-family: {japanese}; }}
 QLineEdit#answer {{ font-size: 21pt; font-weight: 500; }}
-QLabel[role="jp-display"] {{
-    font-family: {font_list([*JAPANESE_SERIF_FONTS, *JAPANESE_FONTS])};
-}}
 QLabel[role="fraction"] {{ color: {t.muted}; }}
 QMainWindow, QDialog, QMessageBox {{ background-color: {t.window}; }}
 QToolTip {{
